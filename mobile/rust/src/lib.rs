@@ -34,6 +34,10 @@ struct Session {
     input: mpsc::Sender<Message>,
     latest: Arc<Mutex<FrameSlot>>,
     kill: Arc<AtomicBool>,
+    /// Хост разрешил ввод с телефона (переключатель на плашке сессии).
+    input_allowed: Arc<AtomicBool>,
+    /// Управление сейчас у владельца ПК (перехват или блокировка).
+    owner_local: Arc<AtomicBool>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<i64, Arc<Session>>>> = OnceLock::new();
@@ -84,11 +88,15 @@ fn start(
     let (tx, mut rx) = mpsc::channel::<Message>(256);
     let latest = Arc::new(Mutex::new(FrameSlot::default()));
     let kill = Arc::new(AtomicBool::new(false));
+    let input_allowed = Arc::new(AtomicBool::new(true));
+    let owner_local = Arc::new(AtomicBool::new(false));
 
     let session = Arc::new(Session {
         input: tx,
         latest: latest.clone(),
         kill: kill.clone(),
+        input_allowed: input_allowed.clone(),
+        owner_local: owner_local.clone(),
     });
     if let Ok(mut map) = sessions().lock() {
         map.insert(handle, session);
@@ -175,6 +183,19 @@ fn start(
                     }
                     Ok(Message::Ping { ts }) => {
                         let _ = writer.lock().await.send(&Message::Pong { ts }).await;
+                    }
+                    Ok(Message::InputToggle { allowed }) => {
+                        input_allowed.store(allowed, Ordering::SeqCst);
+                    }
+                    Ok(Message::ControlState {
+                        owner_is_local,
+                        input_allowed: allowed,
+                    }) => {
+                        input_allowed.store(allowed, Ordering::SeqCst);
+                        owner_local.store(owner_is_local, Ordering::SeqCst);
+                    }
+                    Ok(Message::OwnerTakeover { .. }) => {
+                        owner_local.store(true, Ordering::SeqCst);
                     }
                     Ok(Message::Disconnect { .. }) => {
                         set_error("Удалённый компьютер завершил сессию");
@@ -412,6 +433,57 @@ pub extern "system" fn Java_ru_freodesk_mobile_Native_setClipboard<'local>(
     let text = byte_string(&mut env, &text);
     if let Some(s) = session_of(handle as i64) {
         let _ = s.input.try_send(Message::ClipboardText { text });
+    }
+}
+
+/// Включить/выключить управление с телефона (режим просмотра).
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_setControl(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    want: jboolean,
+) {
+    if let Some(s) = session_of(handle as i64) {
+        let _ = s.input.try_send(Message::ControlRequest { want: want != 0 });
+    }
+}
+
+/// Разрешил ли хост управление прямо сейчас.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_inputAllowed(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jboolean {
+    match session_of(handle as i64) {
+        Some(s) => {
+            if s.input_allowed.load(Ordering::SeqCst) {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+/// Управляет ли сейчас владелец ПК (перехват или блокировка).
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_ownerLocal(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jboolean {
+    match session_of(handle as i64) {
+        Some(s) => {
+            if s.owner_local.load(Ordering::SeqCst) {
+                1
+            } else {
+                0
+            }
+        }
+        None => 0,
     }
 }
 

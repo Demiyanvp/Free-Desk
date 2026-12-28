@@ -36,30 +36,59 @@ pub fn start(rt: &tokio::runtime::Runtime, ctx: Arc<Ctx>) {
         return;
     }
     let cfg = ctx.snapshot();
+    // Новый номер запуска: все задачи прошлого запуска увидят расхождение и завершатся.
+    let generation = ctx.host_generation.fetch_add(1, Ordering::SeqCst) + 1;
     ctx.host_cancel.store(false, Ordering::SeqCst);
     ctx.host_running.store(true, Ordering::SeqCst);
 
     if cfg.accept_lan {
-        rt.spawn(lan_listener(ctx.clone(), cfg.clone()));
+        rt.spawn(lan_listener(ctx.clone(), cfg.clone(), generation));
         if cfg.lan_discovery {
-            rt.spawn(discovery_announce(ctx.clone(), cfg.clone()));
+            rt.spawn(discovery_announce(ctx.clone(), cfg.clone(), generation));
         }
     }
     if cfg.server_configured() {
-        rt.spawn(signaling_loop(ctx.clone(), cfg));
+        rt.spawn(signaling_loop(ctx.clone(), cfg, generation));
     } else {
         ctx.log("Сервер не настроен: работают только прямые подключения по локальной сети по IP-адресу.");
     }
 }
 
 /// Остановить приём подключений.
+///
+/// Кроме флага остановки увеличиваем номер запуска: все фоновые задачи
+/// (слушатель порта, рассылка о себе, сигналинг) сразу становятся недействительными
+/// и закрывают свои сокеты, даже если следом запустится новый приём.
 pub fn stop(ctx: &Arc<Ctx>) {
     ctx.host_cancel.store(true, Ordering::SeqCst);
+    ctx.host_generation.fetch_add(1, Ordering::SeqCst);
     ctx.host_running.store(false, Ordering::SeqCst);
     ctx.log("Приём подключений остановлен.");
 }
 
-async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config) {
+/// Задачи какого запуска ещё работают?
+fn is_current(ctx: &Ctx, generation: u64) -> bool {
+    !ctx.host_cancel.load(Ordering::SeqCst)
+        && ctx.host_generation.load(Ordering::SeqCst) == generation
+}
+
+/// Перезапустить приём подключений (например, после смены порта).
+///
+/// Ждём, пока старый слушатель действительно освободит порт, и только потом
+/// запускаем новый — иначе на одном порту могли работать два слушателя сразу.
+pub fn restart(rt: &tokio::runtime::Runtime, ctx: Arc<Ctx>) {
+    // Тихая остановка: в журнале не нужно «остановлено», если сразу запускаем снова.
+    ctx.host_cancel.store(true, Ordering::SeqCst);
+    ctx.host_generation.fetch_add(1, Ordering::SeqCst);
+    ctx.host_running.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ctx.lan_listening.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    start(rt, ctx);
+}
+
+async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config, generation: u64) {
     let addr = format!("0.0.0.0:{}", cfg.lan_port);
     let listener = match TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -70,16 +99,19 @@ async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config) {
                  подключиться к вам по IP сейчас невозможно.",
                 cfg.lan_port, e
             ));
-            ctx.host_running.store(false, Ordering::SeqCst);
+            if is_current(&ctx, generation) {
+                ctx.host_running.store(false, Ordering::SeqCst);
+            }
             return;
         }
     };
+    ctx.lan_listening.store(true, Ordering::SeqCst);
     ctx.log(format!(
         "Прямые подключения по локальной сети: порт {}",
         cfg.lan_port
     ));
     loop {
-        if ctx.host_cancel.load(Ordering::SeqCst) {
+        if !is_current(&ctx, generation) {
             break;
         }
         match tokio::time::timeout(Duration::from_millis(400), listener.accept()).await {
@@ -105,12 +137,19 @@ async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config) {
             Err(_) => {}
         }
     }
+    // Явно освобождаем порт: после смены настроек он должен закрыться.
+    drop(listener);
+    ctx.lan_listening.store(false, Ordering::SeqCst);
+    ctx.log(format!(
+        "Приём по локальной сети на порту {} закрыт.",
+        cfg.lan_port
+    ));
 }
 
 /// Сообщать о себе в локальной сети: раз в 3 секунды широковещательный UDP-пакет
 /// с ID, именем и портом. Клиент на другом компьютере находит нас по кнопке
 /// «Найти в сети» и не требует вводить IP-адрес вручную.
-async fn discovery_announce(ctx: Arc<Ctx>, cfg: crate::config::Config) {
+async fn discovery_announce(ctx: Arc<Ctx>, cfg: crate::config::Config, generation: u64) {
     let socket = match tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await {
         Ok(s) => s,
         Err(e) => {
@@ -130,22 +169,23 @@ async fn discovery_announce(ctx: Arc<Ctx>, cfg: crate::config::Config) {
         freodesk_core::discovery::DISCOVERY_PORT
     ));
     loop {
-        if ctx.host_cancel.load(Ordering::SeqCst) {
+        if !is_current(&ctx, generation) {
             break;
         }
         let _ = socket.send_to(payload.as_bytes(), target).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
+    ctx.log("Рассылка о себе в локальной сети остановлена.");
 }
 
 /// Цикл работы с сервером сигналинга (переподключение при обрывах).
-async fn signaling_loop(ctx: Arc<Ctx>, cfg: crate::config::Config) {
+async fn signaling_loop(ctx: Arc<Ctx>, cfg: crate::config::Config, generation: u64) {
     loop {
-        if ctx.host_cancel.load(Ordering::SeqCst) {
+        if !is_current(&ctx, generation) {
             break;
         }
-        if let Err(e) = signaling_session(&ctx, &cfg).await {
-            if ctx.host_cancel.load(Ordering::SeqCst) {
+        if let Err(e) = signaling_session(&ctx, &cfg, generation).await {
+            if !is_current(&ctx, generation) {
                 break;
             }
             ctx.error(format!("Сервер сигналинга: {e}"));
@@ -154,7 +194,11 @@ async fn signaling_loop(ctx: Arc<Ctx>, cfg: crate::config::Config) {
     }
 }
 
-async fn signaling_session(ctx: &Arc<Ctx>, cfg: &crate::config::Config) -> Result<(), String> {
+async fn signaling_session(
+    ctx: &Arc<Ctx>,
+    cfg: &crate::config::Config,
+    generation: u64,
+) -> Result<(), String> {
     let mut client = SignalingClient::connect(&cfg.signal_addr())
         .await
         .map_err(|e| format!("не удалось подключиться к {}: {e}", cfg.signal_addr()))?;
@@ -177,7 +221,7 @@ async fn signaling_session(ctx: &Arc<Ctx>, cfg: &crate::config::Config) -> Resul
     ));
 
     loop {
-        if ctx.host_cancel.load(Ordering::SeqCst) {
+        if !is_current(ctx, generation) {
             return Ok(());
         }
         let incoming =
@@ -381,10 +425,12 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
 
     // --- сторож перехвата управления владельцем и буфер обмена ---
     let guard = Arc::new(ControlGuard::new());
+    // Клиент может сам отказаться от управления (режим просмотра на телефоне).
+    let client_control = Arc::new(AtomicBool::new(true));
     let guard_task = tokio::spawn(owner_guard(ctx.clone(), writer.clone(), guard.clone()));
     let clip_task = tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()));
 
-    let reason = input_loop(&ctx, &mut reader, &writer, &guard).await;
+    let reason = input_loop(&ctx, &mut reader, &writer, &guard, &client_control).await;
 
     ctx.session_kill.store(true, Ordering::SeqCst);
     stop_capture.store(true, Ordering::SeqCst);
@@ -393,6 +439,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     clip_task.abort();
     ctx.session_active.store(false, Ordering::SeqCst);
     ctx.remote_active.store(false, Ordering::SeqCst);
+    ctx.overlay.clear();
     ctx.emit(UiEvent::SessionEnded {
         reason: reason.clone(),
     });
@@ -635,6 +682,7 @@ async fn input_loop(
     reader: &mut ChannelReader,
     writer: &Arc<Mutex<ChannelWriter>>,
     guard: &Arc<ControlGuard>,
+    client_control: &Arc<AtomicBool>,
 ) -> String {
     let mut reason = "соединение закрыто удалённой стороной".to_string();
     loop {
@@ -650,9 +698,16 @@ async fn input_loop(
             Ok(m) => m,
             Err(e) => return format!("соединение прервано: {e}"),
         };
-        let allowed = ctx.input_allowed.load(Ordering::SeqCst) && !guard.is_blocked();
+        let allowed = ctx.input_allowed.load(Ordering::SeqCst)
+            && !guard.is_blocked()
+            && client_control.load(Ordering::SeqCst);
+        ctx.overlay.set_visible(!allowed);
         match msg {
             Message::MouseMove { x, y } => {
+                // Положение запоминаем всегда: в режиме просмотра и при блокировке
+                // на экране ПК рисуется виртуальная мышь клиента.
+                ctx.overlay.set_position(x as i32, y as i32);
+                ctx.overlay.set_visible(!allowed);
                 if allowed {
                     input::move_mouse(x as i32, y as i32);
                     guard.mark_inject(Some((x as i32, y as i32)));
@@ -691,6 +746,34 @@ async fn input_loop(
             }
             Message::Ping { ts } => {
                 let _ = writer.lock().await.send(&Message::Pong { ts }).await;
+            }
+            Message::ControlRequest { want } => {
+                let was = client_control.swap(want, Ordering::SeqCst);
+                if was != want {
+                    ctx.log(if want {
+                        "Удалённая сторона включила управление".to_string()
+                    } else {
+                        "Удалённая сторона перешла в режим просмотра".to_string()
+                    });
+                    let allowed_now = want
+                        && ctx.input_allowed.load(Ordering::SeqCst)
+                        && !guard.is_blocked();
+                    let _ = writer
+                        .lock()
+                        .await
+                        .send(&Message::ControlState {
+                            owner_is_local: !want,
+                            input_allowed: allowed_now,
+                        })
+                        .await;
+                    if !want {
+                        ctx.remote_active.store(false, Ordering::SeqCst);
+                    }
+                    ctx.emit(UiEvent::Control {
+                        remote_active: !want && ctx.remote_active.load(Ordering::SeqCst),
+                        input_allowed: ctx.input_allowed.load(Ordering::SeqCst),
+                    });
+                }
             }
             Message::Disconnect { .. } => {
                 reason = "удалённая сторона отключилась".to_string();

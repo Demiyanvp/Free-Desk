@@ -34,6 +34,8 @@ pub struct App {
     remote_fps: f32,
     connect_target: String,
     connect_pin: String,
+    /// Подключаться в режиме «только просмотр»: ввод не отправляется.
+    connect_view_only: bool,
     settings: Config,
     local_ip: String,
     primary_down: bool,
@@ -85,6 +87,7 @@ impl App {
             remote_fps: 0.0,
             connect_target,
             connect_pin: String::new(),
+            connect_view_only: false,
             settings,
             local_ip: local_ip().unwrap_or_else(|| "—".to_string()),
             primary_down: false,
@@ -372,8 +375,7 @@ impl App {
                         self.push_log("Приём подключений остановлен");
                     }
                 } else if ui.button("Начать приём подключений").clicked() {
-                    host::start(&self.rt, self.ctx.clone());
-                    self.push_log("Приём подключений запущен");
+                    self.restart_host();
                 }
                 ui.label(
                     egui::RichText::new("Входящий запрос появится отдельным окном.")
@@ -515,6 +517,20 @@ impl App {
         });
     }
 
+    /// Перезапустить приём подключений в фоне.
+    ///
+    /// Смена порта не должна оставлять «висеть» старый слушатель: сначала закрываем
+    /// прежний приём и ждём освобождения порта, потом запускаем новый.
+    fn restart_host(&mut self) {
+        let rt = self.rt.clone();
+        let ctx = self.ctx.clone();
+        let port = self.settings.lan_port;
+        self.push_log(format!(
+            "Перезапускаю приём подключений на порту {port}: старый приём закрывается…"
+        ));
+        std::thread::spawn(move || host::restart(&rt, ctx));
+    }
+
     /// Добавить устройство в доверенные и сохранить настройки.
     fn trust_device(&mut self, id_value: u32, name: &str) {
         if id_value < 100_000_000 {
@@ -552,8 +568,8 @@ impl App {
             ui.label(egui::RichText::new("Подключиться к другому компьютеру").strong().size(16.0));
             ui.label(
                 egui::RichText::new(
-                    "Введите 9-значный ID (через интернет, нужен сервер) или IP-адрес \
-                     в локальной сети, например 192.168.1.10.",
+                    "Введите 9-значный ID (через интернет, нужен сервер) или адрес: \
+                     IP в локальной сети либо 127.0.0.1:порт для туннеля.",
                 )
                 .small()
                 .weak(),
@@ -563,10 +579,20 @@ impl App {
                 ui.label("ID или IP-адрес:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.connect_target)
-                        .hint_text("123 456 789 или 192.168.1.10")
+                        .hint_text("123 456 789, 192.168.1.10 или 127.0.0.1:21115")
                         .desired_width(240.0),
                 );
             });
+            ui.label(
+                egui::RichText::new(
+                    "Внутри локальной сети — IP компьютера (192.168.1.10). Через интернет без \
+                     своего сервера — туннель (Porthole, Tailscale, SSH): тогда адрес \
+                     127.0.0.1:порт, проброшенный на этом компьютере. Адреса 192.168.x.x \
+                     через интернет не работают.",
+                )
+                .small()
+                .weak(),
+            );
             ui.horizontal(|ui| {
                 ui.label("PIN-код (если требуется):");
                 ui.add(
@@ -575,6 +601,18 @@ impl App {
                         .desired_width(160.0),
                 );
             });
+            ui.checkbox(
+                &mut self.connect_view_only,
+                "Только просмотр (не отправлять мышь и клавиатуру)",
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Удобно, чтобы просто показать свой экран: движения мыши и клавиши на \
+                     удалённый компьютер не уходят.",
+                )
+                .small()
+                .weak(),
+            );
             ui.add_space(4.0);
             let busy = self.session_active();
             ui.horizontal(|ui| {
@@ -680,7 +718,13 @@ impl App {
         }
         self.ctx.save();
         self.push_log("Начинаю подключение…");
-        client::connect(&self.rt, self.ctx.clone(), target, pin);
+        client::connect(
+            &self.rt,
+            self.ctx.clone(),
+            target,
+            pin,
+            self.connect_view_only,
+        );
     }
 
     /// Найти компьютеры Free-Desk в локальной сети.
@@ -992,9 +1036,8 @@ impl App {
             .store(self.settings.owner_return_delay_ms, Ordering::SeqCst);
         self.ctx.save();
         if was_running {
-            host::stop(&self.ctx);
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            host::start(&self.rt, self.ctx.clone());
+            // Сначала закрывается старый приём (вместе со старым портом), затем открывается новый.
+            self.restart_host();
         }
         self.push_log("Настройки сохранены");
     }

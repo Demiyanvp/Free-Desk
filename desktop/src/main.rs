@@ -13,6 +13,7 @@ mod ctx;
 mod history;
 mod host;
 mod input;
+mod overlay;
 mod owner;
 
 use std::sync::Arc;

@@ -57,6 +57,10 @@ pub struct Ctx {
     pub host_running: AtomicBool,
     /// Требуется остановить приём подключений.
     pub host_cancel: AtomicBool,
+    /// Номер запуска приёма: задачи прошлого запуска видят расхождение и завершаются.
+    pub host_generation: AtomicU64,
+    /// Слушатель локальной сети сейчас держит порт.
+    pub lan_listening: AtomicBool,
     /// Требуется завершить активную сессию.
     pub session_kill: AtomicBool,
     /// Сессия активна.
@@ -65,6 +69,10 @@ pub struct Ctx {
     pub input_allowed: AtomicBool,
     /// Удалённая сторона сейчас управляет компьютером.
     pub remote_active: AtomicBool,
+    /// Клиент подключён в режиме «только просмотр»: ввод не отправляется.
+    pub view_only: AtomicBool,
+    /// Виртуальная мышь клиента, которая рисуется на экране ПК.
+    pub overlay: std::sync::Arc<crate::overlay::OverlayState>,
     /// Задержка возврата управления владельцу, мс.
     pub owner_delay_ms: AtomicU64,
     /// Последний кадр для просмотра.
@@ -82,23 +90,29 @@ impl Ctx {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let allow = cfg.allow_input_by_default;
         let delay = cfg.owner_return_delay_ms;
-        Arc::new(Self {
+        let ctx = Arc::new(Self {
             cfg: Mutex::new(cfg),
             ui_tx,
             ui_rx: Mutex::new(ui_rx),
             input_tx: Mutex::new(None),
             host_running: AtomicBool::new(false),
             host_cancel: AtomicBool::new(false),
+            host_generation: AtomicU64::new(0),
+            lan_listening: AtomicBool::new(false),
             session_kill: AtomicBool::new(false),
             session_active: AtomicBool::new(false),
             input_allowed: AtomicBool::new(allow),
             remote_active: AtomicBool::new(false),
+            view_only: AtomicBool::new(false),
+            overlay: crate::overlay::OverlayState::new(),
             owner_delay_ms: AtomicU64::new(delay),
             last_frame: Mutex::new(None),
             peer_name: Mutex::new(String::new()),
             peer_via: Mutex::new(String::new()),
             lan_peers: Mutex::new(Vec::new()),
-        })
+        });
+        crate::overlay::spawn(ctx.overlay.clone());
+        ctx
     }
 
     pub fn snapshot(&self) -> Config {
