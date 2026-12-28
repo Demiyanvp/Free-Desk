@@ -3,6 +3,7 @@
 use crate::client::{self, Target};
 use crate::config::Config;
 use crate::ctx::{ApprovalRequestUi, Ctx, FrameData, UiEvent};
+use crate::history;
 use crate::host;
 use freodesk_core::id;
 use freodesk_core::protocol::Message;
@@ -42,6 +43,14 @@ pub struct App {
     warning_collapsed: bool,
     cursor_pos: (u16, u16),
     cursor_shape: u8,
+    /// История подключений к этому компьютеру (см. `freodesk-history.json`).
+    history: Vec<history::Entry>,
+    /// Когда история читалась с диска в последний раз.
+    history_at: Instant,
+    /// Поле «добавить доверенное устройство по ID».
+    trust_input: String,
+    /// Галочка «доверять этому устройству» в запросе на подключение.
+    approval_trust: bool,
 }
 
 impl App {
@@ -85,6 +94,10 @@ impl App {
             warning_collapsed: cfg.warning_ack,
             cursor_pos: (0, 0),
             cursor_shape: 0,
+            history: history::load(),
+            history_at: Instant::now(),
+            trust_input: String::new(),
+            approval_trust: false,
         };
         app.push_log(format!(
             "Ваш ID: {}. Настройки хранятся в файле freodesk.json рядом с программой.",
@@ -371,10 +384,13 @@ impl App {
         });
 
         ui.add_space(8.0);
-        if let Some(approval) = self.approval.as_ref() {
-            let name = approval.client_name.clone();
-            let cid = approval.client_id;
+        if self.approval.is_some() {
+            let (name, cid) = match self.approval.as_ref() {
+                Some(a) => (a.client_name.clone(), a.client_id),
+                None => (String::new(), 0),
+            };
             let mut respond: Option<bool> = None;
+            let mut trust = self.approval_trust;
             egui::Frame::none()
                 .fill(egui::Color32::from_rgb(40, 60, 45))
                 .rounding(egui::Rounding::same(8.0))
@@ -389,6 +405,10 @@ impl App {
                         "«{name}» (ID {}) хочет подключиться к этому компьютеру и увидеть ваш экран.",
                         id::format_id(cid)
                     ));
+                    ui.checkbox(
+                        &mut trust,
+                        "Доверять этому устройству — больше не спрашивать",
+                    );
                     ui.horizontal(|ui| {
                         if ui
                             .add(egui::Button::new(
@@ -403,12 +423,125 @@ impl App {
                         }
                     });
                 });
+            self.approval_trust = trust;
             if let Some(answer) = respond {
                 if let Some(req) = self.approval.take() {
                     let _ = req.respond.send(answer);
                 }
+                if answer && trust {
+                    self.trust_device(cid, &name);
+                }
+                self.approval_trust = false;
             }
         }
+
+        self.draw_history(ui);
+    }
+
+    /// История подключений к этому компьютеру: кто подключался и с какого устройства.
+    fn draw_history(&mut self, ui: &mut egui::Ui) {
+        if self.history_at.elapsed() > std::time::Duration::from_secs(2) {
+            self.history = history::load();
+            self.history_at = Instant::now();
+        }
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Последние подключения").strong());
+                if ui.button("Обновить").clicked() {
+                    self.history = history::load();
+                    self.history_at = Instant::now();
+                }
+                if ui.button("Очистить историю").clicked() {
+                    history::clear();
+                    self.history.clear();
+                    self.push_log("История подключений очищена");
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "История хранится в файле freodesk-history.json рядом с программой \
+                     и не пропадает после перезапуска.",
+                )
+                .small()
+                .weak(),
+            );
+            if self.history.is_empty() {
+                ui.label(
+                    egui::RichText::new("Пока никто не подключался.").small().weak(),
+                );
+                return;
+            }
+            let entries: Vec<history::Entry> = self.history.iter().take(8).cloned().collect();
+            let trusted_list = self.ctx.snapshot().trusted;
+            let mut to_trust: Option<(u32, String)> = None;
+            let mut to_untrust: Option<u32> = None;
+            for entry in &entries {
+                ui.horizontal(|ui| {
+                    ui.monospace(history::fmt_time(entry.time_ms));
+                    ui.label(egui::RichText::new(entry.label()).strong());
+                    if !entry.addr.is_empty() {
+                        ui.label(egui::RichText::new(format!("· {}", entry.addr)).small().weak());
+                    }
+                    if !entry.via.is_empty() {
+                        ui.label(egui::RichText::new(format!("· {}", entry.via)).small().weak());
+                    }
+                    if !entry.result.is_empty() {
+                        let color = if entry.result.starts_with("подключено") {
+                            egui::Color32::from_rgb(120, 200, 140)
+                        } else {
+                            egui::Color32::from_rgb(230, 160, 120)
+                        };
+                        ui.label(egui::RichText::new(&entry.result).small().color(color));
+                    }
+                    let known = trusted_list.iter().any(|d| d.id == entry.id);
+                    if entry.id >= 100_000_000 {
+                        if known {
+                            if ui.small_button("Убрать доверие").clicked() {
+                                to_untrust = Some(entry.id);
+                            }
+                        } else if ui.small_button("Доверять").clicked() {
+                            to_trust = Some((entry.id, entry.name.clone()));
+                        }
+                    }
+                });
+            }
+            if let Some((tid, tname)) = to_trust {
+                self.trust_device(tid, &tname);
+            }
+            if let Some(tid) = to_untrust {
+                self.untrust_device(tid);
+            }
+        });
+    }
+
+    /// Добавить устройство в доверенные и сохранить настройки.
+    fn trust_device(&mut self, id_value: u32, name: &str) {
+        if id_value < 100_000_000 {
+            return;
+        }
+        if let Ok(mut g) = self.ctx.cfg.lock() {
+            g.trust(id_value, name);
+            self.settings.trusted = g.trusted.clone();
+        }
+        self.ctx.save();
+        self.push_log(format!(
+            "«{name}» (ID {}) добавлено в доверенные: подтверждение больше не потребуется.",
+            id::format_id(id_value)
+        ));
+    }
+
+    /// Убрать устройство из доверенных.
+    fn untrust_device(&mut self, id_value: u32) {
+        if let Ok(mut g) = self.ctx.cfg.lock() {
+            g.untrust(id_value);
+            self.settings.trusted = g.trusted.clone();
+        }
+        self.ctx.save();
+        self.push_log(format!(
+            "Устройство {} удалено из доверенных: снова потребуется подтверждение.",
+            id::format_id(id_value)
+        ));
     }
 
     // ------------------------------------------------------------------
@@ -464,6 +597,17 @@ impl App {
                     ui.label(egui::RichText::new(self.status.clone()).color(egui::Color32::from_rgb(120, 200, 255)));
                 }
             });
+
+            let recent = self.ctx.snapshot().recent_targets;
+            if !recent.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Недавние адреса:").strong());
+                for target in recent {
+                    if ui.button(target.clone()).clicked() {
+                        self.connect_target = target;
+                    }
+                }
+            }
 
             let peers: Vec<freodesk_core::discovery::LanPeer> = self
                 .ctx
@@ -530,7 +674,9 @@ impl App {
         }
 
         if let Ok(mut g) = self.ctx.cfg.lock() {
-            g.last_target = target_text;
+            g.last_target = target_text.clone();
+            g.remember_target(&target_text);
+            self.settings.recent_targets = g.recent_targets.clone();
         }
         self.ctx.save();
         self.push_log("Начинаю подключение…");
@@ -723,6 +869,71 @@ impl App {
 
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Доверенные устройства").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Эти устройства подключаются к этому компьютеру без запроса подтверждения — \
+                     удобно для собственного телефона или второго ПК. Ограничение по времени \
+                     (задержка возврата управления владельцу) и кнопки на плашке сессии \
+                     продолжают работать.",
+                )
+                .small()
+                .weak(),
+            );
+            let trusted = self.ctx.snapshot().trusted;
+            if trusted.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "Пока никого нет. Добавить можно здесь по ID, из истории подключений \
+                         или галочкой в запросе на подключение.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            } else {
+                let mut remove: Option<u32> = None;
+                for device in &trusted {
+                    ui.horizontal(|ui| {
+                        let name = if device.name.trim().is_empty() {
+                            "устройство".to_string()
+                        } else {
+                            device.name.clone()
+                        };
+                        ui.label(format!("{name} — ID {}", id::format_id(device.id)));
+                        if ui.small_button("Убрать доверие").clicked() {
+                            remove = Some(device.id);
+                        }
+                    });
+                }
+                if let Some(device_id) = remove {
+                    self.untrust_device(device_id);
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Доверять устройству с ID:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.trust_input)
+                        .hint_text("123 456 789")
+                        .desired_width(140.0),
+                );
+                if ui.button("Добавить").clicked() {
+                    match id::parse_id(&self.trust_input) {
+                        Some(device_id) => {
+                            let name = "устройство по ID".to_string();
+                            self.trust_input.clear();
+                            self.trust_device(device_id, &name);
+                        }
+                        None => {
+                            self.error =
+                                Some("ID должен состоять из 9 цифр".to_string());
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(egui::RichText::new("Интерфейс").strong());
             let mut show_warning = !self.warning_collapsed;
             if ui
@@ -770,6 +981,9 @@ impl App {
             new_cfg.id = id_keep;
             new_cfg.pin = g.pin.clone();
             new_cfg.auth_mode = g.auth_mode.clone();
+            // Доверенные устройства и недавние адреса меняются на лету — берём актуальные.
+            new_cfg.trusted = g.trusted.clone();
+            new_cfg.recent_targets = g.recent_targets.clone();
             self.settings = new_cfg.clone();
             *g = new_cfg;
         }
@@ -1107,10 +1321,13 @@ impl App {
             }
         }
 
-        if let Some(req) = self.approval.as_ref() {
-            let name = req.client_name.clone();
-            let cid = req.client_id;
+        if self.approval.is_some() {
+            let (name, cid) = match self.approval.as_ref() {
+                Some(a) => (a.client_name.clone(), a.client_id),
+                None => (String::new(), 0),
+            };
             let mut answer: Option<bool> = None;
+            let mut trust = self.approval_trust;
             egui::Window::new("Запрос на подключение")
                 .collapsible(false)
                 .resizable(false)
@@ -1122,6 +1339,10 @@ impl App {
                     ui.label(
                         "Этот пользователь хочет увидеть ваш экран и управлять компьютером. \
                          Принимайте подключения только от тех, кому полностью доверяете.",
+                    );
+                    ui.checkbox(
+                        &mut trust,
+                        "Доверять этому устройству — больше не спрашивать",
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1136,6 +1357,7 @@ impl App {
                         }
                     });
                 });
+            self.approval_trust = trust;
             if let Some(a) = answer {
                 if let Some(req) = self.approval.take() {
                     let _ = req.respond.send(a);
@@ -1145,6 +1367,10 @@ impl App {
                         "Подключение отклонено пользователем"
                     });
                 }
+                if a && trust {
+                    self.trust_device(cid, &name);
+                }
+                self.approval_trust = false;
             }
         }
     }

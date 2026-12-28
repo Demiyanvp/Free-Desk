@@ -36,6 +36,19 @@ fn default_return_delay() -> u64 {
     1000
 }
 
+/// Доверенное устройство: подключается без подтверждения на этом компьютере.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustedDevice {
+    /// 9-значный ID устройства (у телефона он постоянный).
+    pub id: u32,
+    /// Имя устройства для интерфейса.
+    #[serde(default)]
+    pub name: String,
+    /// Когда добавлено (мс с 1970 года).
+    #[serde(default)]
+    pub added_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// 9-значный ID этого компьютера.
@@ -72,6 +85,12 @@ pub struct Config {
     /// Сообщать о себе в локальной сети (поиск компьютеров, UDP 21118).
     #[serde(default = "default_true")]
     pub lan_discovery: bool,
+    /// Устройства, которым разрешено подключаться без подтверждения.
+    #[serde(default)]
+    pub trusted: Vec<TrustedDevice>,
+    /// Последние адреса/ID, к которым подключались с этого компьютера.
+    #[serde(default)]
+    pub recent_targets: Vec<String>,
     /// Последний использованный ID/адрес для подключения.
     #[serde(default)]
     pub last_target: String,
@@ -101,6 +120,8 @@ impl Config {
             allow_input_by_default: true,
             accept_lan: true,
             lan_discovery: true,
+            trusted: Vec::new(),
+            recent_targets: Vec::new(),
             last_target: String::new(),
             warning_ack: false,
         }
@@ -117,6 +138,47 @@ impl Config {
     pub fn server_configured(&self) -> bool {
         !self.server_host.trim().is_empty()
     }
+
+    /// Есть ли устройство в списке доверенных.
+    pub fn is_trusted(&self, id: u32) -> bool {
+        self.trusted.iter().any(|d| d.id == id)
+    }
+
+    /// Добавить устройство в доверенные (повторно не добавляется).
+    pub fn trust(&mut self, id: u32, name: &str) {
+        if id < 100_000_000 || self.is_trusted(id) {
+            return;
+        }
+        self.trusted.push(TrustedDevice {
+            id,
+            name: name.to_string(),
+            added_ms: now_ms(),
+        });
+    }
+
+    /// Убрать устройство из доверенных.
+    pub fn untrust(&mut self, id: u32) {
+        self.trusted.retain(|d| d.id != id);
+    }
+
+    /// Запомнить адрес, к которому подключались (последние 8, без повторов).
+    pub fn remember_target(&mut self, target: &str) {
+        let t = target.trim();
+        if t.is_empty() {
+            return;
+        }
+        self.recent_targets.retain(|x| x != t);
+        self.recent_targets.insert(0, t.to_string());
+        self.recent_targets.truncate(8);
+    }
+}
+
+/// Текущее время в миллисекундах.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Путь к файлу настроек: рядом с исполняемым файлом (портативный режим).

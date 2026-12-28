@@ -568,7 +568,10 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         val pinText = pinEdit.text.toString().trim()
         val pinBytes = if (pinText.length >= 4) pinText.toByteArray(Charsets.UTF_8) else null
-        val name = ("Телефон Free-Desk").toByteArray(Charsets.UTF_8)
+        // Имя устройства видно на компьютере в истории подключений и в запросе доступа.
+        val model = (android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).trim()
+        val deviceName = "Телефон $model"
+        val name = deviceName.toByteArray(Charsets.UTF_8)
         val digits = target.replace(" ", "").replace("-", "")
         val isId = digits.length == 9 && digits.all { it.isDigit() }
 

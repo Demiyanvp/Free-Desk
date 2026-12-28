@@ -31,6 +31,24 @@ pub struct ApprovalRequest {
     pub respond: oneshot::Sender<bool>,
 }
 
+/// Подключающееся устройство: ID и имя, которые прислал клиент.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub id: u32,
+    pub name: String,
+}
+
+/// Место, куда рукопожатие складывает сведения о клиенте.
+///
+/// Нужно, чтобы хост мог записать в историю подключений, кто именно подключался,
+/// даже если сеанс в итоге не состоялся (неверный PIN, отказ владельца).
+pub type SeenPeer = std::sync::Arc<std::sync::Mutex<Option<PeerIdentity>>>;
+
+/// Создать пустое «место» для сведений о клиенте.
+pub fn seen_slot() -> SeenPeer {
+    std::sync::Arc::new(std::sync::Mutex::new(None))
+}
+
 pub struct HandshakeResult {
     pub channel: SecureChannel,
     pub peer_id: u32,
@@ -51,6 +69,8 @@ async fn with_timeout<T>(
 ///
 /// - `pin` — постоянный PIN-код (если режим Pin);
 /// - `skip_approval` — подтверждение уже получено на уровне сигналинга;
+/// - `trusted_ids` — доверенные устройства: подключаются без подтверждения владельца;
+/// - `seen` — сюда записывается ID и имя клиента (для истории подключений);
 /// - `approvals` — канал запросов на подтверждение для интерфейса.
 #[allow(clippy::too_many_arguments)]
 pub async fn host_handshake(
@@ -61,6 +81,8 @@ pub async fn host_handshake(
     screen_size: (u32, u32),
     host_name: String,
     skip_approval: bool,
+    trusted_ids: Vec<u32>,
+    seen: Option<SeenPeer>,
     approvals: mpsc::Sender<ApprovalRequest>,
 ) -> Result<HandshakeResult, SessionError> {
     let mut ch = SecureChannel::plain(transport);
@@ -105,6 +127,16 @@ pub async fn host_handshake(
         }
     };
 
+    if let Some(slot) = &seen {
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(PeerIdentity {
+                id: client_id,
+                name: client_name.clone(),
+            });
+        }
+    }
+    let trusted = trusted_ids.contains(&client_id);
+
     let mut accepted = true;
     let mut reason: u8 = 0;
     match auth_mode {
@@ -119,7 +151,7 @@ pub async fn host_handshake(
             }
         }
         AuthMode::Approval => {
-            if !skip_approval {
+            if !skip_approval && !trusted {
                 let (tx, rx) = oneshot::channel::<bool>();
                 let req = ApprovalRequest {
                     client_name: client_name.clone(),
