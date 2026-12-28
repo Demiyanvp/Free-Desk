@@ -10,6 +10,7 @@ mod capture;
 mod client;
 mod config;
 mod ctx;
+mod history;
 mod host;
 mod input;
 mod owner;

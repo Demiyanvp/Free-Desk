@@ -4,6 +4,7 @@
 
 use crate::capture::{self, Capture};
 use crate::ctx::{ApprovalRequestUi, Ctx, UiEvent};
+use crate::history;
 use crate::input;
 use crate::owner::OwnerMonitor;
 use freodesk_core::net::{ChannelReader, ChannelWriter, Transport};
@@ -91,7 +92,8 @@ async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config) {
                     serve(
                         ctx2,
                         Transport::Tcp(stream),
-                        format!("локальная сеть ({addr})"),
+                        "локальная сеть".to_string(),
+                        addr.to_string(),
                     )
                     .await;
                 });
@@ -203,11 +205,13 @@ async fn signaling_session(ctx: &Arc<Ctx>, cfg: &crate::config::Config) -> Resul
             match freodesk_core::client::relay_accept(&srv, cfg.id).await {
                 Ok(transport) => {
                     let ctx2 = ctx.clone();
+                    let peer_label = format!("сервер {}", cfg.server_host);
                     tokio::spawn(async move {
                         serve(
                             ctx2,
                             transport,
                             "через сервер (сквозное шифрование)".to_string(),
+                            peer_label,
                         )
                         .await;
                     });
@@ -244,7 +248,7 @@ fn handshake_reason(e: &session::SessionError) -> String {
 }
 
 /// Обслужить одно подключение (рукопожатие + сессия).
-pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String) {
+pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: String) {
     let cfg = ctx.snapshot();
     let (sw, sh) = capture::screen_size();
     let auth_mode = if cfg.auth_mode == "pin" && cfg.pin.len() >= 4 {
@@ -270,6 +274,8 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String) {
     } else {
         None
     };
+    let trusted_ids: Vec<u32> = cfg.trusted.iter().map(|d| d.id).collect();
+    let seen = session::seen_slot();
     let result = session::host_handshake(
         transport,
         cfg.id,
@@ -278,6 +284,8 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String) {
         (sw, sh),
         host_name(),
         false,
+        trusted_ids,
+        Some(seen.clone()),
         appr_tx,
     )
     .await;
@@ -286,7 +294,26 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String) {
     let hs = match result {
         Ok(h) => h,
         Err(e) => {
-            ctx.error(format!("Подключение не установлено: {}", handshake_reason(&e)));
+            let reason = handshake_reason(&e);
+            // Даже неудачную попытку запоминаем: видно, кто и откуда стучался.
+            let who = seen
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or(session::PeerIdentity {
+                    id: 0,
+                    name: String::new(),
+                });
+            history::add(history::Entry {
+                time_ms: history::now_ms(),
+                name: who.name,
+                id: who.id,
+                addr: peer.clone(),
+                via: via.clone(),
+                result: reason.clone(),
+                trusted: cfg.is_trusted(who.id),
+            });
+            ctx.error(format!("Подключение не установлено: {reason}"));
             return;
         }
     };
@@ -294,6 +321,26 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String) {
     ctx.session_kill.store(false, Ordering::SeqCst);
     ctx.session_active.store(true, Ordering::SeqCst);
     ctx.remote_active.store(false, Ordering::SeqCst);
+    let trusted_device = cfg.is_trusted(hs.peer_id);
+    history::add(history::Entry {
+        time_ms: history::now_ms(),
+        name: hs.peer_name.clone(),
+        id: hs.peer_id,
+        addr: peer.clone(),
+        via: via.clone(),
+        result: if trusted_device {
+            "подключено (доверенное устройство)".to_string()
+        } else {
+            "подключено".to_string()
+        },
+        trusted: trusted_device,
+    });
+    if trusted_device && auth_mode == AuthMode::Approval {
+        ctx.log(format!(
+            "«{}» — доверенное устройство: подключено без запроса подтверждения.",
+            hs.peer_name
+        ));
+    }
     ctx.set_session_peer(hs.peer_name.clone(), via.clone());
     ctx.emit(UiEvent::SessionStarted {
         peer_name: hs.peer_name.clone(),

@@ -38,6 +38,15 @@ jobs:
             exit 1
           }
 
+      - name: Тесты десктопного приложения
+        shell: pwsh
+        run: |
+          cargo test -p freodesk-desktop 2>&1 | Tee-Object -FilePath test-desktop.log
+          if ($LASTEXITCODE -ne 0) {
+            pwsh -NoProfile -File .github/scripts/report_errors.ps1 -Path test-desktop.log -Title "Тесты приложения"
+            exit 1
+          }
+
       - name: Сборка портативного клиента
         shell: pwsh
         run: |
