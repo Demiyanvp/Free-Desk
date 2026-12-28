@@ -48,6 +48,15 @@ object Native {
 
     external fun setClipboard(handle: Long, text: ByteArray)
 
+    /** Включить (true) или выключить (false) управление с телефона: режим просмотра. */
+    external fun setControl(handle: Long, want: Boolean)
+
+    /** Разрешил ли хост управление прямо сейчас (переключатель на плашке сессии). */
+    external fun inputAllowed(handle: Long): Boolean
+
+    /** Управляет ли сейчас владелец ПК (перехватил или заблокировал ввод). */
+    external fun ownerLocal(handle: Long): Boolean
+
     external fun disconnect(handle: Long)
 
     external fun isConnected(handle: Long): Boolean

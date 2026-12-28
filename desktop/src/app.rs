@@ -34,6 +34,8 @@ pub struct App {
     remote_fps: f32,
     connect_target: String,
     connect_pin: String,
+    /// Подключаться в режиме «только просмотр»: ввод не отправляется.
+    connect_view_only: bool,
     settings: Config,
     local_ip: String,
     primary_down: bool,
@@ -85,6 +87,7 @@ impl App {
             remote_fps: 0.0,
             connect_target,
             connect_pin: String::new(),
+            connect_view_only: false,
             settings,
             local_ip: local_ip().unwrap_or_else(|| "—".to_string()),
             primary_down: false,
@@ -598,6 +601,18 @@ impl App {
                         .desired_width(160.0),
                 );
             });
+            ui.checkbox(
+                &mut self.connect_view_only,
+                "Только просмотр (не отправлять мышь и клавиатуру)",
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Удобно, чтобы просто показать свой экран: движения мыши и клавиши на \
+                     удалённый компьютер не уходят.",
+                )
+                .small()
+                .weak(),
+            );
             ui.add_space(4.0);
             let busy = self.session_active();
             ui.horizontal(|ui| {
@@ -703,7 +718,13 @@ impl App {
         }
         self.ctx.save();
         self.push_log("Начинаю подключение…");
-        client::connect(&self.rt, self.ctx.clone(), target, pin);
+        client::connect(
+            &self.rt,
+            self.ctx.clone(),
+            target,
+            pin,
+            self.connect_view_only,
+        );
     }
 
     /// Найти компьютеры Free-Desk в локальной сети.

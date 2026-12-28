@@ -425,10 +425,12 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
 
     // --- сторож перехвата управления владельцем и буфер обмена ---
     let guard = Arc::new(ControlGuard::new());
+    // Клиент может сам отказаться от управления (режим просмотра на телефоне).
+    let client_control = Arc::new(AtomicBool::new(true));
     let guard_task = tokio::spawn(owner_guard(ctx.clone(), writer.clone(), guard.clone()));
     let clip_task = tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()));
 
-    let reason = input_loop(&ctx, &mut reader, &writer, &guard).await;
+    let reason = input_loop(&ctx, &mut reader, &writer, &guard, &client_control).await;
 
     ctx.session_kill.store(true, Ordering::SeqCst);
     stop_capture.store(true, Ordering::SeqCst);
@@ -437,6 +439,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     clip_task.abort();
     ctx.session_active.store(false, Ordering::SeqCst);
     ctx.remote_active.store(false, Ordering::SeqCst);
+    ctx.overlay.clear();
     ctx.emit(UiEvent::SessionEnded {
         reason: reason.clone(),
     });
@@ -679,6 +682,7 @@ async fn input_loop(
     reader: &mut ChannelReader,
     writer: &Arc<Mutex<ChannelWriter>>,
     guard: &Arc<ControlGuard>,
+    client_control: &Arc<AtomicBool>,
 ) -> String {
     let mut reason = "соединение закрыто удалённой стороной".to_string();
     loop {
@@ -694,9 +698,16 @@ async fn input_loop(
             Ok(m) => m,
             Err(e) => return format!("соединение прервано: {e}"),
         };
-        let allowed = ctx.input_allowed.load(Ordering::SeqCst) && !guard.is_blocked();
+        let allowed = ctx.input_allowed.load(Ordering::SeqCst)
+            && !guard.is_blocked()
+            && client_control.load(Ordering::SeqCst);
+        ctx.overlay.set_visible(!allowed);
         match msg {
             Message::MouseMove { x, y } => {
+                // Положение запоминаем всегда: в режиме просмотра и при блокировке
+                // на экране ПК рисуется виртуальная мышь клиента.
+                ctx.overlay.set_position(x as i32, y as i32);
+                ctx.overlay.set_visible(!allowed);
                 if allowed {
                     input::move_mouse(x as i32, y as i32);
                     guard.mark_inject(Some((x as i32, y as i32)));
@@ -735,6 +746,34 @@ async fn input_loop(
             }
             Message::Ping { ts } => {
                 let _ = writer.lock().await.send(&Message::Pong { ts }).await;
+            }
+            Message::ControlRequest { want } => {
+                let was = client_control.swap(want, Ordering::SeqCst);
+                if was != want {
+                    ctx.log(if want {
+                        "Удалённая сторона включила управление".to_string()
+                    } else {
+                        "Удалённая сторона перешла в режим просмотра".to_string()
+                    });
+                    let allowed_now = want
+                        && ctx.input_allowed.load(Ordering::SeqCst)
+                        && !guard.is_blocked();
+                    let _ = writer
+                        .lock()
+                        .await
+                        .send(&Message::ControlState {
+                            owner_is_local: !want,
+                            input_allowed: allowed_now,
+                        })
+                        .await;
+                    if !want {
+                        ctx.remote_active.store(false, Ordering::SeqCst);
+                    }
+                    ctx.emit(UiEvent::Control {
+                        remote_active: !want && ctx.remote_active.load(Ordering::SeqCst),
+                        input_allowed: ctx.input_allowed.load(Ordering::SeqCst),
+                    });
+                }
             }
             Message::Disconnect { .. } => {
                 reason = "удалённая сторона отключилась".to_string();

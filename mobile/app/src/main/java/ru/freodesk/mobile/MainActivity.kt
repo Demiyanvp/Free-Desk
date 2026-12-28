@@ -17,6 +17,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -49,6 +50,10 @@ class MainActivity : Activity(), ScreenView.Listener {
     private lateinit var fullscreenButton: Button
     private lateinit var warningButton: Button
     private lateinit var warningText: View
+    private lateinit var viewOnlyBox: CheckBox
+    private var viewOnly = false
+    private var lastStatus = ""
+    private var screenLabel = ""
 
     private val ui = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
@@ -139,6 +144,18 @@ class MainActivity : Activity(), ScreenView.Listener {
         fullscreenButton.setOnClickListener { setFullscreen(!fullscreen) }
         connectRow.addView(fullscreenButton, LinearLayout.LayoutParams(0, dp(48), 0.20f))
         connectPanel.addView(connectRow)
+
+        // Галочка «только просмотр» — управление не отправляется вообще.
+        viewOnlyBox = CheckBox(this)
+        viewOnlyBox.text = "Только просмотр (без управления)"
+        viewOnlyBox.textSize = 12f
+        viewOnlyBox.setTextColor(Color.WHITE)
+        viewOnlyBox.isChecked = prefs().getBoolean("view_only", false)
+        viewOnlyBox.setOnCheckedChangeListener { _, checked ->
+            viewOnly = checked
+            prefs().edit().putBoolean("view_only", checked).apply()
+        }
+        connectPanel.addView(viewOnlyBox)
 
         // Строка 3: история подключений (последние адреса, до 8 штук).
         historyScroll = HorizontalScrollView(this)
@@ -257,12 +274,13 @@ class MainActivity : Activity(), ScreenView.Listener {
         val bottom = LinearLayout(this)
         bottom.orientation = LinearLayout.HORIZONTAL
         modeButton = Button(this)
-        modeButton.text = "Касание"
+        modeButton.text = ScreenView.Mode.TOUCH.title
         modeButton.textSize = 11f
         modeButton.isAllCaps = false
         modeButton.setOnClickListener {
-            screenView.touchpadMode = !screenView.touchpadMode
-            modeButton.text = if (screenView.touchpadMode) "Тачпад" else "Касание"
+            val modes = ScreenView.Mode.values()
+            val next = modes[(screenView.mode.ordinal + 1) % modes.size]
+            applyMode(next)
         }
         bottom.addView(modeButton, LinearLayout.LayoutParams(0, dp(44), 1f))
 
@@ -327,6 +345,8 @@ class MainActivity : Activity(), ScreenView.Listener {
         setContentView(root)
 
         // Восстанавливаем сохранённые состояния.
+        viewOnly = viewOnlyBox.isChecked
+        applyMode(ScreenView.Mode.TOUCH)
         setWarningHidden(prefs().getBoolean("warning_hidden", false))
         renderHistory()
         fillLastTarget()
@@ -348,6 +368,7 @@ class MainActivity : Activity(), ScreenView.Listener {
 
     private fun status(text: String) {
         statusText.text = text
+        lastStatus = text
     }
 
     private fun setWarningHidden(hidden: Boolean) {
@@ -472,6 +493,44 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         Native.setClipboard(h, text.toByteArray(Charsets.UTF_8))
         status("Текст отправлен в буфер обмена компьютера")
+    }
+
+    /** Переключить режим экрана и сообщить хосту, нужно ли управление. */
+    private fun applyMode(mode: ScreenView.Mode) {
+        screenView.mode = mode
+        modeButton.text = mode.title
+        val h = handle
+        val wantsControl = mode == ScreenView.Mode.TOUCH || mode == ScreenView.Mode.TRACKPAD
+        if (h != 0L) {
+            Native.setControl(h, wantsControl)
+            refreshStatus()
+        }
+    }
+
+    /** Строка состояния: размер экрана, режим и состояние управления. */
+    private fun refreshStatus() {
+        val parts = ArrayList<String>()
+        if (screenLabel.isNotEmpty()) {
+            parts.add(screenLabel)
+        }
+        parts.add("режим: " + screenView.mode.title)
+        val h = handle
+        if (h == 0L) {
+            parts.add("не подключено")
+        } else if (screenView.mode == ScreenView.Mode.VIEW || screenView.mode == ScreenView.Mode.ZOOM) {
+            parts.add("управление не отправляется")
+        } else if (!Native.inputAllowed(h)) {
+            parts.add("ввод заблокирован владельцем")
+        } else if (Native.ownerLocal(h)) {
+            parts.add("владелец управляет")
+        } else {
+            parts.add("управление активно")
+        }
+        val text = parts.joinToString(" · ")
+        if (text != lastStatus) {
+            lastStatus = text
+            statusText.text = text
+        }
     }
 
     // ------------------------------------------------------------------
@@ -611,6 +670,7 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         handle = newHandle
         connectButton.text = "Отключиться"
+        applyMode(if (viewOnly) ScreenView.Mode.VIEW else ScreenView.Mode.TOUCH)
         status("Подключение…")
         prefs().edit().putString("last_target", target).apply()
         remember(target)
@@ -630,6 +690,7 @@ class MainActivity : Activity(), ScreenView.Listener {
         running.set(false)
         frameThread = null
         connectButton.text = "Подключиться"
+        screenLabel = ""
         status(reason)
     }
 
@@ -674,9 +735,11 @@ class MainActivity : Activity(), ScreenView.Listener {
                     if (bitmap != null) {
                         ui.post {
                             screenView.updateFrame(bitmap)
+                            screenView.setRemoteCursor(cursorX, cursorY)
                             if (width > 0 && height > 0) {
-                                status("Экран ${width}×${height} · управление активно")
+                                screenLabel = "Экран ${width}×${height}"
                             }
+                            refreshStatus()
                         }
                     }
                 } catch (t: Throwable) {

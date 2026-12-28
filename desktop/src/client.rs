@@ -16,13 +16,14 @@ pub fn connect(
     ctx: Arc<Ctx>,
     target: Target,
     pin: Option<String>,
+    view_only: bool,
 ) {
     rt.spawn(async move {
-        run(ctx, target, pin).await;
+        run(ctx, target, pin, view_only).await;
     });
 }
 
-async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>) {
+async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>, view_only: bool) {
     let cfg = ctx.snapshot();
     let server = if cfg.server_configured() {
         Some(ServerAddr::new(
@@ -65,6 +66,7 @@ async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>) {
     };
 
     ctx.session_active.store(true, Ordering::SeqCst);
+    ctx.view_only.store(view_only, Ordering::SeqCst);
     ctx.set_session_peer(hs.peer_name.clone(), via.clone());
     ctx.emit(UiEvent::SessionStarted {
         peer_name: hs.peer_name.clone(),
@@ -81,6 +83,15 @@ async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>) {
     let (writer, mut reader) = hs.channel.split();
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
 
+    if view_only {
+        let _ = writer
+            .lock()
+            .await
+            .send(&Message::ControlRequest { want: false })
+            .await;
+        ctx.log("Режим «только просмотр»: управление не отправляется".to_string());
+    }
+
     // Канал отправки ввода из интерфейса в сеть.
     let (in_tx, mut in_rx) = mpsc::channel::<Message>(512);
     if let Ok(mut g) = ctx.input_tx.lock() {
@@ -93,6 +104,12 @@ async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>) {
             while let Some(msg) = in_rx.recv().await {
                 if ctx_in.session_kill.load(Ordering::SeqCst) {
                     break;
+                }
+                // В режиме «только просмотр» ввод на удалённый ПК не уходит.
+                if ctx_in.view_only.load(Ordering::SeqCst)
+                    && !matches!(msg, Message::ControlRequest { .. } | Message::ClipboardText { .. })
+                {
+                    continue;
                 }
                 if writer_in.lock().await.send(&msg).await.is_err() {
                     break;
@@ -212,6 +229,7 @@ async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>) {
     }
     ctx.session_active.store(false, Ordering::SeqCst);
     ctx.remote_active.store(false, Ordering::SeqCst);
+    ctx.view_only.store(false, Ordering::SeqCst);
     ctx.status("");
     ctx.emit(UiEvent::SessionEnded {
         reason: reason.clone(),

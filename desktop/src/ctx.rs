@@ -69,6 +69,10 @@ pub struct Ctx {
     pub input_allowed: AtomicBool,
     /// Удалённая сторона сейчас управляет компьютером.
     pub remote_active: AtomicBool,
+    /// Клиент подключён в режиме «только просмотр»: ввод не отправляется.
+    pub view_only: AtomicBool,
+    /// Виртуальная мышь клиента, которая рисуется на экране ПК.
+    pub overlay: std::sync::Arc<crate::overlay::OverlayState>,
     /// Задержка возврата управления владельцу, мс.
     pub owner_delay_ms: AtomicU64,
     /// Последний кадр для просмотра.
@@ -86,7 +90,7 @@ impl Ctx {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let allow = cfg.allow_input_by_default;
         let delay = cfg.owner_return_delay_ms;
-        Arc::new(Self {
+        let ctx = Arc::new(Self {
             cfg: Mutex::new(cfg),
             ui_tx,
             ui_rx: Mutex::new(ui_rx),
@@ -99,12 +103,16 @@ impl Ctx {
             session_active: AtomicBool::new(false),
             input_allowed: AtomicBool::new(allow),
             remote_active: AtomicBool::new(false),
+            view_only: AtomicBool::new(false),
+            overlay: crate::overlay::OverlayState::new(),
             owner_delay_ms: AtomicU64::new(delay),
             last_frame: Mutex::new(None),
             peer_name: Mutex::new(String::new()),
             peer_via: Mutex::new(String::new()),
             lan_peers: Mutex::new(Vec::new()),
-        })
+        });
+        crate::overlay::spawn(ctx.overlay.clone());
+        ctx
     }
 
     pub fn snapshot(&self) -> Config {
