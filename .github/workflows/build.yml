@@ -32,9 +32,9 @@ jobs:
       - name: Тесты ядра
         shell: pwsh
         run: |
-          cargo test -p freodesk-core --verbose 2>&1 | Tee-Object -FilePath test-core.log
+          cargo test -p freodesk-core 2>&1 | Tee-Object -FilePath test-core.log
           if ($LASTEXITCODE -ne 0) {
-            pwsh -File .github/scripts/report-errors.ps1 test-core.log
+            python .github/scripts/report_errors.py test-core.log "Тесты ядра"
             exit 1
           }
 
@@ -43,7 +43,7 @@ jobs:
         run: |
           cargo build --release -p freodesk-desktop 2>&1 | Tee-Object -FilePath build-desktop.log
           if ($LASTEXITCODE -ne 0) {
-            pwsh -File .github/scripts/report-errors.ps1 build-desktop.log
+            python .github/scripts/report_errors.py build-desktop.log "Сборка Windows-клиента"
             exit 1
           }
 
@@ -52,7 +52,7 @@ jobs:
         run: |
           cargo build --release -p freodesk-server 2>&1 | Tee-Object -FilePath build-server.log
           if ($LASTEXITCODE -ne 0) {
-            pwsh -File .github/scripts/report-errors.ps1 build-server.log
+            python .github/scripts/report_errors.py build-server.log "Сборка сервера"
             exit 1
           }
 
@@ -98,7 +98,7 @@ jobs:
         run: |
           set -o pipefail
           cargo build --release -p freodesk-server 2>&1 | tee build-server.log || {
-            bash .github/scripts/report-errors.sh build-server.log
+            python3 .github/scripts/report_errors.py build-server.log "Сборка сервера"
             exit 1
           }
 
@@ -167,7 +167,7 @@ jobs:
         working-directory: mobile/rust
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release 2>&1 | tee native.log || {
-            bash ../../.github/scripts/report-errors.sh native.log
+            python3 ../../.github/scripts/report_errors.py native.log "Сборка Android-ядра"
             exit 1
           }
           find ../app/src/main/jniLibs -type f -name "*.so"
@@ -180,7 +180,7 @@ jobs:
       - name: Сборка APK
         run: |
           gradle -p mobile assembleRelease --no-daemon --stacktrace 2>&1 | tee gradle.log || {
-            bash .github/scripts/report-errors.sh gradle.log
+            python3 .github/scripts/report_errors.py gradle.log "Сборка APK"
             exit 1
           }
 
