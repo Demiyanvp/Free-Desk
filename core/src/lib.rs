@@ -8,10 +8,12 @@
 //! - [`session`] — рукопожатие хоста и клиента (PIN / подтверждение);
 //! - [`punch`] — пробитие NAT (UDP hole punching);
 //! - [`signaling`] — клиент rendezvous-сервера (JSON по TCP);
-//! - [`video`] — кодирование/декодирование JPEG-кадров экрана.
+//! - [`video`] — кодирование/декодирование JPEG-кадров экрана;
+//! - [`discovery`] — поиск компьютеров в локальной сети (UDP-broadcast).
 
 pub mod client;
 pub mod crypto;
+pub mod discovery;
 pub mod id;
 pub mod net;
 pub mod protocol;
