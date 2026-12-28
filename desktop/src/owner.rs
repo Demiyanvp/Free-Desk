@@ -13,11 +13,15 @@ fn last_input_tick() -> Option<u32> {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
-    let ok = unsafe { GetLastInputInfo(&mut info).as_bool() };
-    if ok {
-        Some(info.dwTime)
-    } else {
+    // Тип возвращаемого значения у этой функции зависит от версии обёртки,
+    // поэтому результат игнорируем: при ошибке dwTime остаётся нулевым.
+    unsafe {
+        let _ = GetLastInputInfo(&mut info);
+    }
+    if info.dwTime == 0 {
         None
+    } else {
+        Some(info.dwTime)
     }
 }
 

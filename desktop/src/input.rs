@@ -162,12 +162,14 @@ mod platform {
             cbSize: size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
-        let mut shape = cursor_shape::ARROW;
         unsafe {
-            if GetCursorInfo(&mut ci).as_bool() {
-                shape = classify(ci.hCursor);
-            }
+            let _ = GetCursorInfo(&mut ci);
         }
+        let shape = if !ci.hCursor.0.is_null() {
+            classify(ci.hCursor)
+        } else {
+            cursor_shape::ARROW
+        };
         (x, y, shape)
     }
 
