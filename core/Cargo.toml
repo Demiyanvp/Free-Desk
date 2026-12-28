@@ -1,6 +1,6 @@
 [package]
 name = "freodesk-core"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Free-Desk: ядро протокола удалённого рабочего стола (сеть, шифрование, P2P)"
 
