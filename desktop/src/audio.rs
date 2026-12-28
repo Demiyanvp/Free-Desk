@@ -6,7 +6,7 @@
 //! На других платформах модуль ничего не делает.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
 
@@ -38,7 +38,7 @@ pub fn start_capture(stop: Arc<AtomicBool>, send: Sender<AudioChunk>) {
 
 /// Воспроизведение звука, приходящего с удалённого компьютера.
 pub struct Playback {
-    tx: Sender<AudioChunk>,
+    tx: std::sync::mpsc::Sender<AudioChunk>,
     stop: Arc<AtomicBool>,
 }
 
