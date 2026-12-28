@@ -372,8 +372,7 @@ impl App {
                         self.push_log("Приём подключений остановлен");
                     }
                 } else if ui.button("Начать приём подключений").clicked() {
-                    host::start(&self.rt, self.ctx.clone());
-                    self.push_log("Приём подключений запущен");
+                    self.restart_host();
                 }
                 ui.label(
                     egui::RichText::new("Входящий запрос появится отдельным окном.")
@@ -513,6 +512,20 @@ impl App {
                 self.untrust_device(tid);
             }
         });
+    }
+
+    /// Перезапустить приём подключений в фоне.
+    ///
+    /// Смена порта не должна оставлять «висеть» старый слушатель: сначала закрываем
+    /// прежний приём и ждём освобождения порта, потом запускаем новый.
+    fn restart_host(&mut self) {
+        let rt = self.rt.clone();
+        let ctx = self.ctx.clone();
+        let port = self.settings.lan_port;
+        self.push_log(format!(
+            "Перезапускаю приём подключений на порту {port}: старый приём закрывается…"
+        ));
+        std::thread::spawn(move || host::restart(&rt, ctx));
     }
 
     /// Добавить устройство в доверенные и сохранить настройки.
@@ -1002,9 +1015,8 @@ impl App {
             .store(self.settings.owner_return_delay_ms, Ordering::SeqCst);
         self.ctx.save();
         if was_running {
-            host::stop(&self.ctx);
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            host::start(&self.rt, self.ctx.clone());
+            // Сначала закрывается старый приём (вместе со старым портом), затем открывается новый.
+            self.restart_host();
         }
         self.push_log("Настройки сохранены");
     }

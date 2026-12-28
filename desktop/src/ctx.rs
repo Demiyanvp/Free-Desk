@@ -57,6 +57,10 @@ pub struct Ctx {
     pub host_running: AtomicBool,
     /// Требуется остановить приём подключений.
     pub host_cancel: AtomicBool,
+    /// Номер запуска приёма: задачи прошлого запуска видят расхождение и завершаются.
+    pub host_generation: AtomicU64,
+    /// Слушатель локальной сети сейчас держит порт.
+    pub lan_listening: AtomicBool,
     /// Требуется завершить активную сессию.
     pub session_kill: AtomicBool,
     /// Сессия активна.
@@ -89,6 +93,8 @@ impl Ctx {
             input_tx: Mutex::new(None),
             host_running: AtomicBool::new(false),
             host_cancel: AtomicBool::new(false),
+            host_generation: AtomicU64::new(0),
+            lan_listening: AtomicBool::new(false),
             session_kill: AtomicBool::new(false),
             session_active: AtomicBool::new(false),
             input_allowed: AtomicBool::new(allow),
