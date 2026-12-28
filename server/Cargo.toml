@@ -1,6 +1,6 @@
 [package]
 name = "freodesk-server"
-version = "0.3.1"
+version = "0.5.0"
 edition = "2021"
 description = "Free-Desk: лёгкий сервер сигналинга (rendezvous) и ретрансляции"
 
@@ -14,3 +14,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2", features = ["tls"] }

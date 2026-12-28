@@ -6,6 +6,14 @@
 
 use thiserror::Error;
 
+impl ProtocolError {
+    /// Сообщение неизвестного типа: его можно просто пропустить,
+    /// не разрывая соединение (нужно для совместимости версий).
+    pub fn is_ignorable(&self) -> bool {
+        matches!(self, ProtocolError::UnknownType(_))
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
     #[error("неполный кадр: требуется {0} байт, доступно {1}")]
@@ -54,6 +62,28 @@ pub const MSG_FILE_CHUNK: u8 = 0x17;
 pub const MSG_FILE_END: u8 = 0x18;
 /// Передача файла отменена.
 pub const MSG_FILE_CANCEL: u8 = 0x19;
+/// Служебная комбинация, которую нельзя нажать обычными клавишами.
+pub const MSG_SPECIAL_KEY: u8 = 0x1a;
+/// Клавиша по физическому скан-коду (как на настоящей клавиатуре).
+pub const MSG_SCAN_KEY: u8 = 0x1b;
+/// Профиль прав клиента в этой сессии.
+pub const MSG_PERMISSIONS: u8 = 0x1c;
+/// Задание печати: документ напечатан на управляемом ПК.
+pub const MSG_PRINT_OFFER: u8 = 0x1d;
+/// Итог печати у оператора.
+pub const MSG_PRINT_RESULT: u8 = 0x1e;
+
+/// Служебные комбинации для `SpecialKey.kind`.
+pub mod special_key {
+    /// Ctrl+Alt+Del (secure attention sequence).
+    pub const CTRL_ALT_DEL: u8 = 1;
+}
+
+/// Дополнительные признаки `ScanKey.flags`.
+pub mod scan_flags {
+    /// Расширенная клавиша (стрелки, Insert/Delete, правый Ctrl/Alt, Win).
+    pub const EXTENDED: u8 = 1;
+}
 
 /// Наибольший размер куска файла за одно сообщение.
 pub const MAX_FILE_CHUNK: usize = 64 * 1024;
@@ -125,6 +155,10 @@ pub enum Message {
         pin_proof: [u8; 32],
         has_pin: bool,
         client_name: String,
+        /// ОС клиента (`windows`, `android`, …); пусто — старая версия.
+        client_os: String,
+        /// Версия клиента; пусто — старая версия.
+        client_version: String,
     },
     HostAuthResult {
         accepted: bool,
@@ -219,6 +253,32 @@ pub enum Message {
     FileCancel {
         id: u32,
         reason: u8,
+    },
+    /// Служебная комбинация (см. `special_key`).
+    SpecialKey {
+        kind: u8,
+    },
+    /// Задание печати: пакет байт приходит обычным файловым каналом с тем же `id`.
+    PrintOffer {
+        id: u32,
+        name: String,
+        size: u64,
+    },
+    /// Чем закончилась печать у оператора.
+    PrintResult {
+        id: u32,
+        ok: bool,
+        note: String,
+    },
+    /// Профиль прав, назначенный владельцем ПК.
+    Permissions {
+        profile: crate::permissions::PermissionProfile,
+    },
+    /// Клавиша по физическому скан-коду: агент применит свою раскладку.
+    ScanKey {
+        scan_code: u16,
+        flags: u8,
+        down: bool,
     },
 }
 
@@ -372,11 +432,16 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             pin_proof,
             has_pin,
             client_name,
+            client_os,
+            client_version,
         } => {
             w.u8(MSG_CLIENT_AUTH);
             w.bytes(pin_proof);
             w.u8(if *has_pin { 1 } else { 0 });
             w.string(client_name);
+            // Поля добавлены в версии 0.4: старый хост просто не прочитает хвост.
+            w.string(client_os);
+            w.string(client_version);
         }
         Message::HostAuthResult { accepted, reason } => {
             w.u8(MSG_HOST_AUTH_RESULT);
@@ -524,6 +589,39 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             w.u32_le(*id);
             w.u8(*reason);
         }
+        Message::SpecialKey { kind } => {
+            w.u8(MSG_SPECIAL_KEY);
+            w.u8(*kind);
+        }
+        Message::PrintOffer { id, name, size } => {
+            w.u8(MSG_PRINT_OFFER);
+            w.u32_le(*id);
+            w.string(name);
+            w.u64_le(*size);
+        }
+        Message::PrintResult { id, ok, note } => {
+            w.u8(MSG_PRINT_RESULT);
+            w.u32_le(*id);
+            w.u8(if *ok { 1 } else { 0 });
+            w.string(note);
+        }
+        Message::Permissions { profile } => {
+            w.u8(MSG_PERMISSIONS);
+            let bytes = profile.encode();
+            w.u8(bytes[0]);
+            w.u8(bytes[1]);
+            w.u8(bytes[2]);
+        }
+        Message::ScanKey {
+            scan_code,
+            flags,
+            down,
+        } => {
+            w.u8(MSG_SCAN_KEY);
+            w.u16_le(*scan_code);
+            w.u8(*flags);
+            w.u8(if *down { 1 } else { 0 });
+        }
     }
     w.finish()
 }
@@ -570,6 +668,9 @@ pub fn decode(body: &[u8]) -> Result<Message, ProtocolError> {
                 pin_proof,
                 has_pin,
                 client_name,
+                // Хвост может отсутствовать (старый клиент) — это не ошибка.
+                client_os: r.string().unwrap_or_default(),
+                client_version: r.string().unwrap_or_default(),
             })
         }
         MSG_HOST_AUTH_RESULT => {
@@ -683,6 +784,25 @@ pub fn decode(body: &[u8]) -> Result<Message, ProtocolError> {
             let data = r.bytes(len)?.to_vec();
             Ok(Message::FileChunk { id, data })
         }
+        MSG_SPECIAL_KEY => Ok(Message::SpecialKey { kind: r.u8()? }),
+        MSG_PRINT_OFFER => Ok(Message::PrintOffer {
+            id: r.u32_le()?,
+            name: r.string()?,
+            size: r.u64_le()?,
+        }),
+        MSG_PRINT_RESULT => Ok(Message::PrintResult {
+            id: r.u32_le()?,
+            ok: r.u8()? != 0,
+            note: r.string()?,
+        }),
+        MSG_PERMISSIONS => Ok(Message::Permissions {
+            profile: crate::permissions::PermissionProfile::decode([r.u8()?, r.u8()?, r.u8()?]),
+        }),
+        MSG_SCAN_KEY => Ok(Message::ScanKey {
+            scan_code: r.u16_le()?,
+            flags: r.u8()?,
+            down: r.u8()? != 0,
+        }),
         MSG_FILE_END => Ok(Message::FileEnd { id: r.u32_le()? }),
         MSG_FILE_CANCEL => Ok(Message::FileCancel {
             id: r.u32_le()?,
@@ -768,6 +888,8 @@ mod tests {
             pin_proof: [1u8; 32],
             has_pin: true,
             client_name: "Компьютер Иван".to_string(),
+            client_os: "windows".to_string(),
+            client_version: "0.4.0".to_string(),
         });
         roundtrip(&Message::HostAuthResult {
             accepted: false,
@@ -850,6 +972,29 @@ mod tests {
         });
         roundtrip(&Message::FileEnd { id: 3 });
         roundtrip(&Message::FileCancel { id: 3, reason: 1 });
+        roundtrip(&Message::SpecialKey {
+            kind: special_key::CTRL_ALT_DEL,
+        });
+        roundtrip(&Message::PrintOffer {
+            id: 9,
+            name: "накладная.pdf".to_string(),
+            size: 123_456,
+        });
+        roundtrip(&Message::PrintResult {
+            id: 9,
+            ok: true,
+            note: "напечатано".to_string(),
+        });
+        for kind in crate::permissions::ProfileKind::ALL {
+            roundtrip(&Message::Permissions {
+                profile: crate::permissions::PermissionProfile::new(kind),
+            });
+        }
+        roundtrip(&Message::ScanKey {
+            scan_code: 0x1E,
+            flags: scan_flags::EXTENDED,
+            down: true,
+        });
     }
 
     #[test]

@@ -36,6 +36,18 @@ fn default_return_delay() -> u64 {
     1000
 }
 
+fn default_audit_size() -> u64 {
+    8
+}
+
+fn default_audit_retention() -> u64 {
+    30
+}
+
+fn default_profile_kind() -> u8 {
+    freodesk_core::permissions::ProfileKind::Full.to_u8()
+}
+
 /// Доверенное устройство: подключается без подтверждения на этом компьютере.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustedDevice {
@@ -76,9 +88,36 @@ pub struct Config {
     /// Задержка возврата управления владельцу ПК, мс.
     #[serde(default = "default_return_delay")]
     pub owner_return_delay_ms: u64,
+    /// Перехватывать локальные горячие клавиши и отправлять их на удалённый ПК.
+    #[serde(default)]
+    pub intercept_hotkeys: bool,
     /// Передавать звук с этого компьютера подключённым клиентам.
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
+    /// Токен SSO (OpenID Connect), если сервер требует вход через провайдера.
+    #[serde(default)]
+    pub sso_token: String,
+    /// Разрешить печать документов с этого ПК на принтер оператора.
+    #[serde(default)]
+    pub allow_print: bool,
+    /// Локальный принтер оператора для печати полученных документов.
+    #[serde(default)]
+    pub print_printer: String,
+    /// Вести журнал событий (JSONL рядом с настройками).
+    #[serde(default = "default_true")]
+    pub audit_enabled: bool,
+    /// Предел размера файла журнала в мегабайтах (после — ротация).
+    #[serde(default = "default_audit_size")]
+    pub audit_max_mb: u64,
+    /// Сколько дней хранить старые файлы журнала (0 — не удалять).
+    #[serde(default = "default_audit_retention")]
+    pub audit_retention_days: u64,
+    /// Профиль прав, который этот компьютер даёт подключённым клиентам.
+    #[serde(default = "default_profile_kind")]
+    pub profile_kind: u8,
+    /// Свои права для профиля «Свой набор».
+    #[serde(default)]
+    pub custom_permissions: u16,
     /// Разрешать удалённый ввод по умолчанию.
     #[serde(default = "default_true")]
     pub allow_input_by_default: bool,
@@ -120,7 +159,16 @@ impl Config {
             fps: default_fps(),
             quality: default_quality(),
             owner_return_delay_ms: default_return_delay(),
+            intercept_hotkeys: false,
             audio_enabled: true,
+            sso_token: String::new(),
+            allow_print: false,
+            print_printer: String::new(),
+            audit_enabled: true,
+            audit_max_mb: default_audit_size(),
+            audit_retention_days: default_audit_retention(),
+            profile_kind: default_profile_kind(),
+            custom_permissions: freodesk_core::permissions::PermissionSet::all().bits(),
             allow_input_by_default: true,
             accept_lan: true,
             lan_discovery: true,
@@ -128,6 +176,17 @@ impl Config {
             recent_targets: Vec::new(),
             last_target: String::new(),
             warning_ack: false,
+        }
+    }
+
+    /// Профиль прав для новых подключений к этому компьютеру.
+    pub fn permission_profile(&self) -> freodesk_core::permissions::PermissionProfile {
+        use freodesk_core::permissions::{PermissionProfile, PermissionSet, ProfileKind};
+        let kind = ProfileKind::from_u8(self.profile_kind);
+        if kind == ProfileKind::Custom {
+            PermissionProfile::custom(PermissionSet::from_bits(self.custom_permissions))
+        } else {
+            PermissionProfile::new(kind)
         }
     }
 
@@ -183,6 +242,14 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Папка программы: там лежат `freodesk.json` и журнал `audit.jsonl`.
+pub fn app_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Путь к файлу настроек: рядом с исполняемым файлом (портативный режим).

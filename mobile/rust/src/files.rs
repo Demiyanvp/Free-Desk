@@ -45,6 +45,11 @@ fn note(text: String) {
     }
 }
 
+/// Показать сообщение в интерфейсе телефона (общая очередь событий).
+pub fn log(text: &str) {
+    note(text.to_string());
+}
+
 /// Забрать очередное сообщение о файлах.
 pub fn take_event() -> Option<String> {
     events().lock().ok().and_then(|mut list| {

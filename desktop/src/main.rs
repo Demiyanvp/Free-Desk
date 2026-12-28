@@ -6,17 +6,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod audit;
 mod audio;
 mod capture;
 mod client;
 mod config;
+mod devices;
 mod ctx;
 mod files;
 mod history;
+mod hotkeys;
 mod host;
 mod input;
 mod overlay;
 mod owner;
+mod printing;
 
 use std::sync::Arc;
 
@@ -58,6 +62,16 @@ fn main() -> eframe::Result<()> {
         .init();
 
     let cfg = config::load();
+    // Журнал событий: JSONL рядом с настройками программы.
+    if cfg.audit_enabled {
+        audit::init(
+            config::app_dir(),
+            cfg.audit_max_mb.max(1) * 1024 * 1024,
+            cfg.audit_retention_days,
+        );
+    }
+    // Реестр устройств и политика условного доступа.
+    devices::load();
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)

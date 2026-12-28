@@ -1,6 +1,6 @@
 [package]
 name = "freodesk-desktop"
-version = "0.3.1"
+version = "0.5.0"
 edition = "2021"
 description = "Free-Desk: портативный клиент для Windows"
 

@@ -2,6 +2,7 @@
 //! просмотр экрана и отправка ввода.
 
 use crate::files;
+use crate::audit;
 use crate::ctx::{Ctx, FrameData, UiEvent};
 use freodesk_core::client::ServerAddr;
 use freodesk_core::protocol::Message;
@@ -55,6 +56,15 @@ async fn run(
     let on_status = move |s: &str| status_ctx.status(s);
     let client_name = format!("{} ({})", crate::host::host_name(), cfg.id);
 
+    // Токен SSO (если вставлен в настройках): сервер проверит его и вернёт роль.
+    let sso_token = {
+        let token = cfg.sso_token.trim().to_string();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token)
+        }
+    };
     let hs = match freodesk_core::client::connect(
         &target,
         &server,
@@ -63,6 +73,7 @@ async fn run(
         pin,
         cfg.lan_port,
         &on_status,
+        sso_token.as_deref(),
     )
     .await
     {
@@ -77,6 +88,17 @@ async fn run(
     ctx.session_active.store(true, Ordering::SeqCst);
     ctx.view_only.store(view_only, Ordering::SeqCst);
     ctx.set_session_peer(hs.peer_name.clone(), via.clone());
+    let audit_session = audit::begin_session();
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(
+            freodesk_core::audit::AuditEvent::SessionStart,
+            audit_session,
+            "я (оператор)",
+        )
+        .with_device(freodesk_core::id::format_id(hs.peer_id))
+        .with_detail("peer", hs.peer_name.clone())
+        .with_detail("via", via.clone()),
+    );
     ctx.emit(UiEvent::SessionStarted {
         peer_name: hs.peer_name.clone(),
         peer_id: hs.peer_id,
@@ -179,12 +201,51 @@ async fn run(
         }
         let msg = match reader.recv().await {
             Ok(m) => m,
+            Err(e) if e.is_ignorable() => continue,
             Err(e) => {
                 reason = format!("соединение прервано: {e}");
                 break;
             }
         };
         match msg {
+            Message::PrintOffer { id, name, size } => {
+                if !ctx.remote_allows(freodesk_core::permissions::PermissionSet::PRINT) {
+                    ctx.log("Задание печати отклонено: удалённый ПК не разрешает печать".to_string());
+                    continue;
+                }
+                files::mark_print(id, &name);
+                ctx.log(format!(
+                    "Удалённый ПК печатает документ «{name}» ({} Б) — выбирайте принтер",
+                    size
+                ));
+            }
+            Message::Permissions { profile } => {
+                ctx.set_remote(profile);
+                audit::record(
+                    freodesk_core::audit::AuditRecord::new(
+                        freodesk_core::audit::AuditEvent::PermissionChange,
+                        audit::session(),
+                        "удалённый ПК",
+                    )
+                    .with_detail("profile", profile.label())
+                    .with_detail("allowed", profile.permissions.describe()),
+                );
+                ctx.log(format!(
+                    "Удалённый ПК назначил права: {} ({})",
+                    profile.label(),
+                    profile.permissions.describe()
+                ));
+                if !profile.allows(freodesk_core::permissions::PermissionSet::CONTROL_INPUT) {
+                    ctx.view_only.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ctx.log(
+                        "Управление недоступно по профилю прав: сессия идёт в режиме просмотра"
+                            .to_string(),
+                    );
+                }
+                if !profile.allows(freodesk_core::permissions::PermissionSet::VIEW_SCREEN) {
+                    ctx.log("Удалённый ПК не разрешает просмотр экрана".to_string());
+                }
+            }
             Message::VideoFrame {
                 seq,
                 width,
@@ -271,6 +332,15 @@ async fn run(
     ctx.remote_active.store(false, Ordering::SeqCst);
     ctx.view_only.store(false, Ordering::SeqCst);
     ctx.status("");
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(
+            freodesk_core::audit::AuditEvent::SessionEnd,
+            audit::session(),
+            "я (оператор)",
+        )
+        .with_detail("reason", reason.clone()),
+    );
+    audit::end_session();
     ctx.emit(UiEvent::SessionEnded {
         reason: reason.clone(),
     });

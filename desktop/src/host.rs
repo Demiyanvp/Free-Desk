@@ -2,15 +2,20 @@
 //! через сервер сигналинга, трансляция экрана, приём ввода и
 //! перехват управления владельцем.
 
+use crate::audit;
 use crate::audio;
 use crate::capture::{self, Capture};
 use crate::ctx::{ApprovalRequestUi, Ctx, UiEvent};
+use crate::devices;
 use crate::files;
 use crate::history;
 use crate::input;
 use crate::owner::OwnerMonitor;
+use crate::printing;
 use freodesk_core::net::{ChannelReader, ChannelWriter, Transport};
-use freodesk_core::protocol::{AuthMode, Message};
+use freodesk_core::audit::AuditEvent;
+use freodesk_core::permissions::{PermissionSet, PermissionProfile};
+use freodesk_core::protocol::{scan_flags, special_key, AuthMode, Message};
 use freodesk_core::session::{self, ApprovalRequest};
 use freodesk_core::signaling::SignalingClient;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +23,51 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
+
+/// Текущий час по местному времени (0–23) — для условного доступа по времени.
+fn local_hour() -> u8 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Смещение берём из переменной TZ-среды Windows через локальное время системы.
+    let offset_min = local_offset_minutes();
+    let local = (secs as i64 + offset_min * 60).rem_euclid(86_400);
+    ((local / 3600) % 24) as u8
+}
+
+/// Смещение местного времени относительно UTC в минутах.
+fn local_offset_minutes() -> i64 {
+    #[cfg(windows)]
+    {
+        // GetTimeZoneInformation через PowerShell слишком дорого на каждое подключение,
+        // поэтому читаем смещение один раз и держим в статике.
+        static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *OFFSET.get_or_init(|| {
+            let output = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-Date).Offset.TotalMinutes",
+                ])
+                .output();
+            match output {
+                Ok(out) => String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<f64>()
+                    .map(|v| v as i64)
+                    .unwrap_or(0),
+                Err(_) => 0,
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -204,8 +254,14 @@ async fn signaling_session(
     let mut client = SignalingClient::connect(&cfg.signal_addr())
         .await
         .map_err(|e| format!("не удалось подключиться к {}: {e}", cfg.signal_addr()))?;
+    // Токен SSO (если задан в настройках) уходит вместе с регистрацией.
+    let sso_token = if cfg.sso_token.trim().is_empty() {
+        None
+    } else {
+        Some(cfg.sso_token.clone())
+    };
     let reg = client
-        .register(cfg.id, "tcp")
+        .register(cfg.id, "tcp", sso_token.as_deref())
         .await
         .map_err(|e| format!("ошибка регистрации: {e}"))?;
     if reg.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -215,6 +271,19 @@ async fn signaling_session(
                 .and_then(|m| m.as_str())
                 .unwrap_or("неизвестная причина")
         ));
+    }
+    if let Some(role) = reg.get("role").and_then(|r| r.as_str()) {
+        if sso_token.is_some() {
+            ctx.log(format!("SSO: сервер подтвердил вход, роль {role}"));
+            ctx.sso_role.store(
+                match role {
+                    "admin" => 2,
+                    "operator" => 1,
+                    _ => 0,
+                },
+                Ordering::SeqCst,
+            );
+        }
     }
     ctx.log(format!(
         "Готов к подключениям по ID {} через сервер {}",
@@ -321,6 +390,8 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         None
     };
     let trusted_ids: Vec<u32> = cfg.trusted.iter().map(|d| d.id).collect();
+    // Заблокированные устройства отсекаются ещё до проверки PIN-кода.
+    let blocked_ids = devices::blocked_ids();
     let seen = session::seen_slot();
     let result = session::host_handshake(
         transport,
@@ -331,6 +402,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         host_name(),
         false,
         trusted_ids,
+        blocked_ids,
         Some(seen.clone()),
         appr_tx,
     )
@@ -349,7 +421,16 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
                 .unwrap_or(session::PeerIdentity {
                     id: 0,
                     name: String::new(),
+                    os: String::new(),
+                    version: String::new(),
                 });
+            audit::record(
+                freodesk_core::audit::AuditRecord::new(AuditEvent::AuthFail, 0, who.name.clone())
+                    .with_device(freodesk_core::id::format_id(who.id))
+                    .with_result("denied")
+                    .with_detail("reason", reason.clone())
+                    .with_detail("addr", peer.clone()),
+            );
             history::add(history::Entry {
                 time_ms: history::now_ms(),
                 name: who.name,
@@ -363,6 +444,64 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
             return;
         }
     };
+
+    // Реестр устройств и условный доступ: ОС, версия, адрес, время суток.
+    let peer_ip = peer
+        .rsplit_once(':')
+        .map(|(host, _)| host.to_string())
+        .unwrap_or_else(|| peer.clone());
+    let peer_ip = peer_ip.trim_matches(['[', ']']).to_string();
+    let info = freodesk_core::devices::DeviceInfo {
+        id: hs.peer_id,
+        name: hs.peer_name.clone(),
+        os: hs.peer_os.clone(),
+        version: hs.peer_version.clone(),
+        ip: peer_ip,
+        hour: local_hour(),
+    };
+    let access = devices::remember(&info);
+    let mut conditional_profile: Option<PermissionProfile> = None;
+    match access {
+        freodesk_core::devices::AccessDecision::Allow => {}
+        freodesk_core::devices::AccessDecision::Deny(reason) => {
+            audit::record(
+                freodesk_core::audit::AuditRecord::new(
+                    AuditEvent::AuthFail,
+                    audit::session(),
+                    hs.peer_name.clone(),
+                )
+                .with_device(freodesk_core::id::format_id(hs.peer_id))
+                .with_result("denied")
+                .with_detail("reason", reason.clone()),
+            );
+            let mut channel = hs.channel;
+            let _ = channel.send(&Message::Disconnect { reason: 2 }).await;
+            ctx.error(format!("Подключение отклонено политикой доступа: {reason}"));
+            ctx.log(format!(
+                "«{}» не прошло условный доступ: {reason}",
+                hs.peer_name
+            ));
+            return;
+        }
+        freodesk_core::devices::AccessDecision::Downgrade(profile, reason) => {
+            ctx.log(format!(
+                "Условный доступ: {reason} — права понижены до «{}»",
+                profile.label()
+            ));
+            audit::record(
+                freodesk_core::audit::AuditRecord::new(
+                    AuditEvent::PermissionChange,
+                    audit::session(),
+                    hs.peer_name.clone(),
+                )
+                .with_device(freodesk_core::id::format_id(hs.peer_id))
+                .with_result("downgraded")
+                .with_detail("reason", reason)
+                .with_detail("profile", profile.label()),
+            );
+            conditional_profile = Some(profile);
+        }
+    }
 
     ctx.session_kill.store(false, Ordering::SeqCst);
     ctx.session_active.store(true, Ordering::SeqCst);
@@ -388,6 +527,22 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         ));
     }
     ctx.set_session_peer(hs.peer_name.clone(), via.clone());
+    let audit_session = audit::begin_session();
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(
+            AuditEvent::SessionStart,
+            audit_session,
+            hs.peer_name.clone(),
+        )
+        .with_device(freodesk_core::id::format_id(hs.peer_id))
+        .with_detail("via", via.clone())
+        .with_detail("peer", peer.clone()),
+    );
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(AuditEvent::AuthOk, audit_session, hs.peer_name.clone())
+            .with_device(freodesk_core::id::format_id(hs.peer_id))
+            .with_detail("mode", if trusted_device { "доверенное устройство" } else { "PIN или подтверждение" }),
+    );
     ctx.emit(UiEvent::SessionStarted {
         peer_name: hs.peer_name.clone(),
         peer_id: hs.peer_id,
@@ -402,6 +557,37 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
 
     let (writer, mut reader) = hs.channel.split();
     let writer = Arc::new(Mutex::new(writer));
+
+    // Профиль прав назначает владелец ПК; клиент узнаёт его первым сообщением
+    // и показывает, что ему разрешено, а агент проверяет каждое действие сам.
+    let mut profile: PermissionProfile = ctx.grant();
+    if let Some(limited) = conditional_profile {
+        profile.restrict(limited.permissions);
+    }
+    // Роль SSO «viewer» на этом ПК: управлять другими ему нельзя.
+    if ctx.sso_role.load(Ordering::SeqCst) == 0 && !cfg.sso_token.trim().is_empty() {
+        profile.restrict(freodesk_core::permissions::PermissionSet::from_bits(
+            freodesk_core::permissions::PermissionSet::VIEW_SCREEN,
+        ));
+        ctx.log("SSO: роль viewer — сессия только в режиме просмотра".to_string());
+    }
+    {
+        let _ = writer
+            .lock()
+            .await
+            .send(&Message::Permissions { profile })
+            .await;
+    }
+    ctx.log(format!("Профиль прав для подключения: {}", profile.label()));
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(AuditEvent::PermissionChange, audit_session, "владелец ПК")
+            .with_detail("profile", profile.label())
+            .with_detail("allowed", profile.permissions.describe()),
+    );
+    if !profile.allows(PermissionSet::CONTROL_INPUT) {
+        ctx.input_allowed.store(false, Ordering::SeqCst);
+        ctx.log("Управление вводом закрыто профилем прав: сессия идёт в режиме просмотра".to_string());
+    }
 
     // Очередь отправки из интерфейса хоста (например, файлов) — в тот же канал.
     let (host_out_tx, mut host_out_rx) = mpsc::channel::<Message>(64);
@@ -422,11 +608,14 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     // --- трансляция экрана ---
     let stop_capture = Arc::new(AtomicBool::new(false));
     let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(3);
-    {
+    if profile.allows(PermissionSet::VIEW_SCREEN) {
         let stop = stop_capture.clone();
         let quality = cfg.quality;
         let fps = cfg.fps.clamp(1, 60);
         std::thread::spawn(move || capture_thread(stop, frame_tx, quality, fps));
+    } else {
+        drop(frame_tx);
+        ctx.log("Профиль прав не разрешает просмотр экрана: трансляция выключена".to_string());
     }
     // Сколько кусков звука ждёт отправки: пока звук ждёт, видео не занимает канал.
     let audio_pending = Arc::new(AtomicU64::new(0));
@@ -514,7 +703,21 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         guard.clone(),
         client_control.clone(),
     ));
-    let clip_task = tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()));
+    // Задания печати: только если владелец ПК разрешил печать и профиль прав её даёт.
+    let print_stop = Arc::new(AtomicBool::new(false));
+    if cfg.allow_print && profile.allows(PermissionSet::PRINT) {
+        printing::spawn_spool_watcher(ctx.clone(), print_stop.clone());
+        ctx.log(format!(
+            "Печать разрешена: документы для «{}» уходят оператору из папки {}",
+            printing::PRINTER_NAME,
+            printing::spool_dir().display()
+        ));
+    }
+    let clip_task = if profile.allows(PermissionSet::CLIPBOARD_READ) {
+        tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()))
+    } else {
+        tokio::spawn(async {})
+    };
 
     let reason = input_loop(
         &ctx,
@@ -528,6 +731,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     .await;
 
     ctx.session_kill.store(true, Ordering::SeqCst);
+    print_stop.store(true, Ordering::SeqCst);
     stop_capture.store(true, Ordering::SeqCst);
     audio_stop.store(true, Ordering::SeqCst);
     audio_task.abort();
@@ -542,6 +746,12 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     ctx.emit(UiEvent::SessionEnded {
         reason: reason.clone(),
     });
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(AuditEvent::SessionEnd, audit_session, hs.peer_name.clone())
+            .with_device(freodesk_core::id::format_id(hs.peer_id))
+            .with_detail("reason", reason.clone()),
+    );
+    audit::end_session();
     ctx.log(format!("Сессия завершена: {reason}"));
 }
 
@@ -830,11 +1040,15 @@ async fn input_loop(
         }
         let msg = match reader.recv().await {
             Ok(m) => m,
+            // Неизвестное сообщение (более новая версия собеседника) — просто пропускаем.
+            Err(e) if e.is_ignorable() => continue,
             Err(e) => return format!("соединение прервано: {e}"),
         };
+        let perms = ctx.grant();
         let allowed = ctx.input_allowed.load(Ordering::SeqCst)
             && !guard.is_blocked()
-            && client_control.load(Ordering::SeqCst);
+            && client_control.load(Ordering::SeqCst)
+            && perms.allows(PermissionSet::CONTROL_INPUT);
         ctx.overlay.set_visible(!allowed);
         match msg {
             Message::MouseMove { x, y } => {
@@ -872,7 +1086,70 @@ async fn input_loop(
                     ctx.remote_active.store(true, Ordering::SeqCst);
                 }
             }
+            Message::SpecialKey { kind } => {
+                let denied = !perms.allows(PermissionSet::SPECIAL_KEYS) || !allowed;
+                audit::record(
+                    freodesk_core::audit::AuditRecord::new(
+                        AuditEvent::SpecialKey,
+                        audit::session(),
+                        ctx.peer_label(),
+                    )
+                    .with_result(if denied { "denied" } else { "ok" })
+                    .with_detail("key", if kind == special_key::CTRL_ALT_DEL { "ctrl+alt+del" } else { "другая" }),
+                );
+                if !perms.allows(PermissionSet::SPECIAL_KEYS) {
+                    ctx.log("Служебная клавиша отклонена: профиль прав её не разрешает".to_string());
+                } else if allowed {
+                    if kind == special_key::CTRL_ALT_DEL {
+                        match input::send_sas() {
+                            Ok(()) => ctx.log("Отправлено Ctrl+Alt+Del".to_string()),
+                            Err(e) => ctx.log(format!("Ctrl+Alt+Del: {e}")),
+                        }
+                    }
+                    guard.mark_inject(None);
+                    ctx.remote_active.store(true, Ordering::SeqCst);
+                } else {
+                    ctx.log("Ctrl+Alt+Del отклонено: ввод запрещён".to_string());
+                }
+            }
+            Message::ScanKey {
+                scan_code,
+                flags,
+                down,
+            } => {
+                if !perms.allows(PermissionSet::HOTKEYS) || !allowed {
+                    audit::record(
+                        freodesk_core::audit::AuditRecord::new(
+                            AuditEvent::Hotkey,
+                            audit::session(),
+                            ctx.peer_label(),
+                        )
+                        .with_result("denied")
+                        .with_detail("scan", format!("0x{scan_code:02x}")),
+                    );
+                }
+                if !perms.allows(PermissionSet::HOTKEYS) {
+                    ctx.log("Горячие клавиши отклонены: профиль прав их не разрешает".to_string());
+                } else if allowed {
+                    input::scan_key(scan_code, flags & scan_flags::EXTENDED != 0, down);
+                    guard.mark_inject(None);
+                    ctx.remote_active.store(true, Ordering::SeqCst);
+                }
+            }
             Message::ClipboardText { text } => {
+                if !perms.allows(PermissionSet::CLIPBOARD_WRITE) {
+                    // Текст буфера в журнал не пишем — только факт запрета.
+                    audit::record(
+                        freodesk_core::audit::AuditRecord::new(
+                            AuditEvent::PermissionChange,
+                            audit::session(),
+                            ctx.peer_label(),
+                        )
+                        .with_result("denied")
+                        .with_detail("action", "запись буфера обмена"),
+                    );
+                    continue;
+                }
                 guard.set_clipboard_seen(text.clone());
                 if let Ok(mut clipboard) = arboard::Clipboard::new() {
                     let _ = clipboard.set_text(text);
@@ -909,12 +1186,59 @@ async fn input_loop(
                     });
                 }
             }
-            Message::FileStart { id, name, size } => files::begin(ctx, id, &name, size),
-            Message::FileChunk { id, data } => files::write(id, &data),
+            Message::PrintResult { id, ok, note } => {
+                audit::record(
+                    freodesk_core::audit::AuditRecord::new(
+                        AuditEvent::PrintJob,
+                        audit::session(),
+                        ctx.peer_label(),
+                    )
+                    .with_result(if ok { "ok" } else { "error" })
+                    .with_detail("job", id.to_string())
+                    .with_detail("note", note.clone()),
+                );
+                ctx.log(if ok {
+                    format!("Оператор напечатал задание {id}: {note}")
+                } else {
+                    format!("Печать задания {id} не удалась: {note}")
+                });
+            }
+            Message::FileStart { id, name, size } => {
+                if perms.allows(PermissionSet::FILE_TRANSFER) {
+                    audit::record(
+                        freodesk_core::audit::AuditRecord::new(
+                            AuditEvent::FileTransfer,
+                            audit::session(),
+                            ctx.peer_label(),
+                        )
+                        .with_result("ok")
+                        .with_detail("file", name.clone())
+                        .with_detail("size", size.to_string()),
+                    );
+                    files::begin(ctx, id, &name, size)
+                } else {
+                    audit::record(
+                        freodesk_core::audit::AuditRecord::new(
+                            AuditEvent::FileTransfer,
+                            audit::session(),
+                            ctx.peer_label(),
+                        )
+                        .with_result("denied")
+                        .with_detail("file", name.clone()),
+                    );
+                    ctx.log("Передача файлов отклонена: профиль прав её не разрешает".to_string());
+                }
+            }
+            Message::FileChunk { id, data } => {
+                if perms.allows(PermissionSet::FILE_TRANSFER) {
+                    files::write(id, &data)
+                }
+            }
             Message::FileEnd { id } => files::finish(ctx, id),
             Message::FileCancel { id, .. } => files::cancel(ctx, id),
             Message::AudioRequest { want } => {
-                let host_allows = ctx.audio_enabled.load(Ordering::SeqCst);
+                let host_allows =
+                    ctx.audio_enabled.load(Ordering::SeqCst) && perms.allows(PermissionSet::AUDIO);
                 let now_on = want && host_allows;
                 audio_on.store(now_on, Ordering::SeqCst);
                 if now_on {

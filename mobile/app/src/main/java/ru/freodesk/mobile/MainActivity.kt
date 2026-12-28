@@ -61,6 +61,24 @@ class MainActivity : Activity(), ScreenView.Listener {
 
         @Volatile
         private var liveTarget = ""
+
+        // Права сессии: те же номера битов, что в ядре (`PermissionSet`).
+        private const val P_VIEW = 1
+        private const val P_CONTROL = 1 shl 1
+        private const val P_CLIP_READ = 1 shl 2
+        private const val P_CLIP_WRITE = 1 shl 3
+        private const val P_FILES = 1 shl 4
+        private const val P_AUDIO = 1 shl 5
+        private const val P_PRINT = 1 shl 6
+        private const val P_SPECIAL = 1 shl 7
+        private const val P_HOTKEYS = 1 shl 8
+
+        private const val PROFILE_VIEW_ONLY = 0
+        private const val PROFILE_CONTROL = 1
+        private const val PROFILE_FILES_ONLY = 2
+        private const val PROFILE_PRINT_ONLY = 3
+        private const val PROFILE_FULL = 4
+        private const val PROFILE_CUSTOM = 5
     }
 
     private lateinit var targetEdit: EditText
@@ -81,6 +99,7 @@ class MainActivity : Activity(), ScreenView.Listener {
     private lateinit var controlBox: CheckBox
     private lateinit var audioBox: CheckBox
     private lateinit var soundButton: Button
+    private lateinit var keysScroll: HorizontalScrollView
     private var lastStatus = ""
     private var screenLabel = ""
     private val audioRunning = AtomicBoolean(true)
@@ -336,7 +355,60 @@ class MainActivity : Activity(), ScreenView.Listener {
         addKeyButton(keys, "←", 0x25, false)
         addKeyButton(keys, "→", 0x27, false)
         addKeyButton(keys, "F5", 0x74, false)
+        // Полный ряд F1–F12: без них не добраться до меню и настроек программ.
+        for (index in 1..12) {
+            if (index == 5) continue
+            addKeyButton(keys, "F$index", 0x6F + index, false)
+        }
+        // Готовые сочетания — одним нажатием.
+        val presets = listOf(
+            "Ctrl+C" to intArrayOf(0x11, 0x43),
+            "Ctrl+V" to intArrayOf(0x11, 0x56),
+            "Ctrl+X" to intArrayOf(0x11, 0x58),
+            "Ctrl+A" to intArrayOf(0x11, 0x41),
+            "Ctrl+Z" to intArrayOf(0x11, 0x5A),
+            "Ctrl+S" to intArrayOf(0x11, 0x53),
+            "Alt+Tab" to intArrayOf(0x12, 0x09),
+            "Alt+F4" to intArrayOf(0x12, 0x73),
+            "Win+D" to intArrayOf(0x5B, 0x44),
+            "Win+R" to intArrayOf(0x5B, 0x52),
+            "Ctrl+Shift+Esc" to intArrayOf(0x11, 0x10, 0x1B)
+        )
+        for ((label, combo) in presets) {
+            val presetButton = Button(this)
+            presetButton.text = label
+            presetButton.textSize = 11f
+            presetButton.isAllCaps = false
+            presetButton.setTextColor(Color.WHITE)
+            presetButton.setBackgroundColor(0xFF2A4C63.toInt())
+            presetButton.setPadding(dp(8), 0, dp(8), 0)
+            val presetParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(42)
+            )
+            presetParams.setMargins(dp(2), 0, dp(2), 0)
+            keys.addView(presetButton, presetParams)
+            presetButton.setOnClickListener { sendCombo(combo) }
+        }
+        val cadButton = Button(this)
+        cadButton.text = "Ctrl+Alt+Del"
+        cadButton.textSize = 12f
+        cadButton.isAllCaps = false
+        cadButton.setTextColor(Color.WHITE)
+        cadButton.setOnClickListener {
+            val h = handle
+            if (h == 0L) {
+                status("Нет подключения")
+            } else if (!allows(P_SPECIAL)) {
+                status("Профиль прав не разрешает Ctrl+Alt+Del")
+            } else {
+                Native.specialKey(h, 1)
+                status("Отправлено Ctrl+Alt+Del")
+            }
+        }
+        keys.addView(cadButton, LinearLayout.LayoutParams(dp(120), dp(40)))
         scroll.addView(keys)
+        keysScroll = scroll
         root.addView(
             scroll,
             LinearLayout.LayoutParams(
@@ -372,6 +444,16 @@ class MainActivity : Activity(), ScreenView.Listener {
         clipboardButton.isAllCaps = false
         clipboardButton.setOnClickListener { sendClipboard() }
         bottom.addView(clipboardButton, LinearLayout.LayoutParams(0, dp(44), 1f))
+
+        val keysToggle = Button(this)
+        keysToggle.text = "⌨ Панель"
+        keysToggle.textSize = 11f
+        keysToggle.isAllCaps = false
+        keysToggle.setOnClickListener {
+            keysScroll.visibility =
+                if (keysScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        bottom.addView(keysToggle, LinearLayout.LayoutParams(0, dp(44), 1f))
 
         soundButton = Button(this)
         soundButton.text = "🔊 Звук"
@@ -487,6 +569,46 @@ class MainActivity : Activity(), ScreenView.Listener {
 
     private fun prefs() = getSharedPreferences("freodesk", Context.MODE_PRIVATE)
 
+    // ------------------------------------------------------------------
+    // Профиль прав от удалённого компьютера
+    // ------------------------------------------------------------------
+
+    /** Маска прав сессии; -1 — прав пока нет (соединение не установлено). */
+    private fun perms(): Int {
+        val h = handle
+        if (h == 0L) return -1
+        return try {
+            Native.permissions(h) and 0xFFFF
+        } catch (t: Throwable) {
+            -1
+        }
+    }
+
+    private fun allows(flag: Int): Boolean {
+        val mask = perms()
+        return mask < 0 || (mask and flag) != 0
+    }
+
+    private fun profileTitle(): String? {
+        val h = handle
+        if (h == 0L) return null
+        val packed = try {
+            Native.permissions(h)
+        } catch (t: Throwable) {
+            return null
+        }
+        if (packed < 0) return null
+        val kind = packed ushr 16
+        if (kind == PROFILE_FULL || kind == PROFILE_CUSTOM) return null
+        return when (kind) {
+            PROFILE_VIEW_ONLY -> "права: только просмотр"
+            PROFILE_CONTROL -> "права: управление"
+            PROFILE_FILES_ONLY -> "права: только файлы"
+            PROFILE_PRINT_ONLY -> "права: только печать"
+            else -> null
+        }
+    }
+
     private fun status(text: String) {
         statusText.text = text
         lastStatus = text
@@ -572,9 +694,38 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
     }
 
+    /** Отправить сочетание: модификаторы, клавиша, отпускание в обратном порядке. */
+    private fun sendCombo(vks: IntArray) {
+        val h = handle
+        if (h == 0L) {
+            status("Нет подключения")
+            return
+        }
+        if (vks.isEmpty()) return
+        if (!allows(P_CONTROL)) {
+            status("Профиль прав не разрешает управление")
+            return
+        }
+        releaseModifiers()
+        val modifiers = vks.dropLast(1)
+        val key = vks.last()
+        for (modifier in modifiers) {
+            Native.keyEvent(h, modifier, true, 0)
+        }
+        Native.keyEvent(h, key, true, 0)
+        Native.keyEvent(h, key, false, 0)
+        for (modifier in modifiers.reversed()) {
+            Native.keyEvent(h, modifier, false, 0)
+        }
+    }
+
     private fun sendKey(vk: Int) {
         val h = handle
         if (h == 0L) return
+        if (!allows(P_CONTROL)) {
+            status("Профиль прав не разрешает управление")
+            return
+        }
         Native.keyEvent(h, vk, true, 0)
         Native.keyEvent(h, vk, false, 0)
     }
@@ -618,6 +769,15 @@ class MainActivity : Activity(), ScreenView.Listener {
 
     /** Переключить режим экрана и сообщить хосту, нужно ли управление. */
     private fun applyMode(mode: ScreenView.Mode) {
+        if (
+            (mode == ScreenView.Mode.TOUCH || mode == ScreenView.Mode.TRACKPAD) &&
+            !allows(P_CONTROL)
+        ) {
+            status("Профиль прав не разрешает управление: остаётся просмотр")
+            screenView.mode = ScreenView.Mode.VIEW
+            modeButton.text = ScreenView.Mode.VIEW.title
+            return
+        }
         screenView.mode = mode
         modeButton.text = mode.title
         val h = handle
@@ -636,6 +796,7 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         parts.add("режим: " + screenView.mode.title)
         val h = handle
+        profileTitle()?.let { parts.add(it) }
         if (h == 0L) {
             parts.add("не подключено")
         } else if (screenView.mode == ScreenView.Mode.VIEW || screenView.mode == ScreenView.Mode.ZOOM) {
@@ -704,6 +865,10 @@ class MainActivity : Activity(), ScreenView.Listener {
         val h = handle
         if (h == 0L) {
             status("Нет подключения")
+            return
+        }
+        if (!allows(P_FILES)) {
+            status("Профиль прав не разрешает передачу файлов")
             return
         }
         Thread {

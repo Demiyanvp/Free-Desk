@@ -1,10 +1,15 @@
 //! Интерфейс Free-Desk (полностью на русском языке).
 
+use crate::audit;
 use crate::client::{self, Target};
-use crate::config::Config;
+use crate::devices;
+use freodesk_core::devices::{MismatchAction, TrustState};
+use crate::config::{self, Config};
 use crate::ctx::{ApprovalRequestUi, Ctx, FrameData, UiEvent};
 use crate::files;
 use crate::history;
+use crate::hotkeys;
+use crate::printing;
 use crate::host;
 use freodesk_core::id;
 use freodesk_core::protocol::Message;
@@ -58,6 +63,22 @@ pub struct App {
     trust_input: String,
     /// Галочка «доверять этому устройству» в запросе на подключение.
     approval_trust: bool,
+    /// Документы, полученные для печати на принтере оператора.
+    prints: Vec<PrintItem>,
+    /// Принтеры этого компьютера (для выбора при печати).
+    printers: Vec<String>,
+    /// Список принтеров уже прочитан в этой сессии.
+    printers_loaded: bool,
+    /// Черновик политики условного доступа (сохраняется по кнопке).
+    policy: freodesk_core::devices::AccessPolicy,
+
+}
+
+/// Документ, ожидающий печати на локальном принтере.
+pub struct PrintItem {
+    id: u32,
+    name: String,
+    path: String,
 }
 
 impl App {
@@ -108,7 +129,49 @@ impl App {
             history_at: Instant::now(),
             trust_input: String::new(),
             approval_trust: false,
+            prints: Vec::new(),
+            printers: Vec::new(),
+            printers_loaded: false,
+            policy: devices::policy(),
+
         };
+        // Перехват горячих клавиш: клавиши уходят на удалённый ПК скан-кодами.
+        {
+            let ctx_hot = app.ctx.clone();
+            hotkeys::start(Box::new(move |event: hotkeys::HookEvent| match event {
+                hotkeys::HookEvent::Scan {
+                    scan,
+                    extended,
+                    down,
+                } => {
+                    ctx_hot.send_input(Message::ScanKey {
+                        scan_code: scan,
+                        flags: if extended {
+                            freodesk_core::protocol::scan_flags::EXTENDED
+                        } else {
+                            0
+                        },
+                        down,
+                    });
+                }
+                hotkeys::HookEvent::Special(kind) => {
+                    // Отпускаем модификаторы на удалённой стороне и шлём служебную команду.
+                    ctx_hot.send_input(Message::ScanKey {
+                        scan_code: 0x1D,
+                        flags: 0,
+                        down: false,
+                    });
+                    ctx_hot.send_input(Message::ScanKey {
+                        scan_code: 0x38,
+                        flags: 0,
+                        down: false,
+                    });
+                    ctx_hot.send_input(Message::SpecialKey { kind });
+                }
+            }));
+            hotkeys::set_enabled(app.settings.intercept_hotkeys && app.session_active());
+        }
+
         app.push_log(format!(
             "Ваш ID: {}. Настройки хранятся в файле freodesk.json рядом с программой.",
             id::format_id(cfg.id)
@@ -147,6 +210,12 @@ impl App {
                     self.error = Some(text);
                 }
                 UiEvent::Status(text) => self.status = text,
+                UiEvent::PrintReady { id, name, path } => {
+                    self.push_log(format!("Документ готов к печати: {name}"));
+                    if !self.prints.iter().any(|item| item.id == id) {
+                        self.prints.push(PrintItem { id, name, path });
+                    }
+                }
                 UiEvent::Approval(req) => {
                     self.approval = Some(req);
                 }
@@ -166,6 +235,8 @@ impl App {
                     ));
                     self.status = format!("Подключено: {peer_name}");
                     self.show_viewer = true;
+                    // Список принтеров читается при первом показе блока «Печать».
+                    self.printers_loaded = false;
                 }
                 UiEvent::SessionEnded { reason } => {
                     self.push_log(format!("Сессия завершена: {reason}"));
@@ -174,6 +245,7 @@ impl App {
                     self.pending_frame = None;
                     self.primary_down = false;
                     self.secondary_down = false;
+                    self.prints.clear();
                 }
                 UiEvent::Control {
                     remote_active,
@@ -548,6 +620,14 @@ impl App {
             self.settings.trusted = g.trusted.clone();
         }
         self.ctx.save();
+        audit::record(
+            freodesk_core::audit::AuditRecord::new(
+                freodesk_core::audit::AuditEvent::DeviceTrust,
+                audit::session(),
+                name,
+            )
+            .with_device(id::format_id(id_value)),
+        );
         self.push_log(format!(
             "«{name}» (ID {}) добавлено в доверенные: подтверждение больше не потребуется.",
             id::format_id(id_value)
@@ -561,6 +641,14 @@ impl App {
             self.settings.trusted = g.trusted.clone();
         }
         self.ctx.save();
+        audit::record(
+            freodesk_core::audit::AuditRecord::new(
+                freodesk_core::audit::AuditEvent::DeviceRevoke,
+                audit::session(),
+                "владелец ПК",
+            )
+            .with_device(id::format_id(id_value)),
+        );
         self.push_log(format!(
             "Устройство {} удалено из доверенных: снова потребуется подтверждение.",
             id::format_id(id_value)
@@ -635,6 +723,30 @@ impl App {
                     self.ctx.request_disconnect();
                 }
                 if busy {
+                    let allowed = !self.ctx.view_only.load(Ordering::SeqCst)
+                        && self
+                            .ctx
+                            .remote_allows(freodesk_core::permissions::PermissionSet::SPECIAL_KEYS);
+                    let response = ui.add_enabled(
+                        allowed,
+                        egui::Button::new("Ctrl+Alt+Del").small(),
+                    );
+                    if response
+                        .on_hover_text(
+                            "Отправить защищённое сочетание на удалённый компьютер \
+                             (вход в систему, диспетчер задач, блокировка). Нужно право \
+                             «служебные клавиши» в профиле прав; на удалённом ПК ещё нужны \
+                             права администратора или запуск как служба.",
+                        )
+                        .clicked()
+                    {
+                        self.ctx.send_input(Message::SpecialKey {
+                            kind: freodesk_core::protocol::special_key::CTRL_ALT_DEL,
+                        });
+                        self.push_log("Отправлено Ctrl+Alt+Del".to_string());
+                    }
+                }
+                if busy {
                     // Режим можно переключать на ходу — прямо с этой стороны.
                     let viewing = self.ctx.view_only.load(Ordering::SeqCst);
                     let label = if viewing {
@@ -672,6 +784,21 @@ impl App {
             });
 
             if busy {
+                let profile = self.ctx.remote();
+                if profile.kind != freodesk_core::permissions::ProfileKind::Full {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Права от удалённого ПК: {} — {}",
+                            profile.kind.title(),
+                            profile.permissions.describe()
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(255, 190, 90)),
+                    );
+                }
+            }
+
+            if busy {
                 ui.add_space(8.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(egui::RichText::new("Файлы").strong().size(16.0));
@@ -691,7 +818,16 @@ impl App {
                                 .hint_text("C:\\Users\\Имя\\Документы\\отчёт.pdf")
                                 .desired_width(280.0),
                         );
-                        if ui.button("Отправить").clicked() {
+                        let can_send = self
+                            .ctx
+                            .remote_allows(freodesk_core::permissions::PermissionSet::FILE_TRANSFER);
+                        if ui
+                            .add_enabled(can_send, egui::Button::new("Отправить"))
+                            .on_disabled_hover_text(
+                                "Удалённый ПК не разрешает передачу файлов (профиль прав)",
+                            )
+                            .clicked()
+                        {
                             files::start_send(self.ctx.clone(), self.file_path.clone());
                         }
                         if ui.button("Открыть папку").clicked() {
@@ -720,6 +856,125 @@ impl App {
                                 .weak(),
                             );
                         }
+                    }
+                });
+            }
+
+            // --- печать: документы с удалённого ПК на принтер оператора ---
+            if busy && self
+                .ctx
+                .remote_allows(freodesk_core::permissions::PermissionSet::PRINT)
+            {
+                // Копия списка: интерфейс внутри замыкания меняет self.
+                let items: Vec<(u32, String, String)> = self
+                    .prints
+                    .iter()
+                    .map(|item| (item.id, item.name.clone(), item.path.clone()))
+                    .collect();
+                if !self.printers_loaded {
+                    self.printers_loaded = true;
+                    self.printers = printing::list_printers();
+                }
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Печать").strong().size(16.0));
+                    ui.label(
+                        egui::RichText::new(
+                            "Документ, отправленный на принтер «Free-Desk Printer» на удалённом \
+                             ПК, появляется здесь. Выберите свой принтер и нажмите «Печать».",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        let selected = if self.settings.print_printer.is_empty() {
+                            "Принтер по умолчанию".to_string()
+                        } else {
+                            self.settings.print_printer.clone()
+                        };
+                        let mut chosen = self.settings.print_printer.clone();
+                        egui::ComboBox::from_id_source("print_printer")
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut chosen,
+                                    String::new(),
+                                    "Принтер по умолчанию",
+                                );
+                                for name in self.printers.clone() {
+                                    ui.selectable_value(&mut chosen, name.clone(), name);
+                                }
+                            });
+                        if chosen != self.settings.print_printer {
+                            self.settings.print_printer = chosen;
+                            self.ctx.save();
+                        }
+                        if ui.button("Обновить список принтеров").clicked() {
+                            self.printers = printing::list_printers();
+                            if self.printers.is_empty() {
+                                self.push_log("Принтеры не найдены".to_string());
+                            }
+                        }
+                    });
+                    if items.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Заданий печати пока нет.")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    let mut done: Vec<u32> = Vec::new();
+                    for (id, name, path) in &items {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("• {name} — {path}"));
+                            if ui.button("Печать").clicked() {
+                                let printer = self.settings.print_printer.clone();
+                                let (ok, note) = match printing::print_file(path, &printer) {
+                                    Ok(()) => (
+                                        true,
+                                        format!(
+                                            "отправлено: {}",
+                                            if printer.is_empty() {
+                                                "принтер по умолчанию"
+                                            } else {
+                                                printer.as_str()
+                                            }
+                                        ),
+                                    ),
+                                    Err(e) => (false, e),
+                                };
+                                audit::record(
+                                    freodesk_core::audit::AuditRecord::new(
+                                        freodesk_core::audit::AuditEvent::PrintJob,
+                                        audit::session(),
+                                        "я (оператор)",
+                                    )
+                                    .with_result(if ok { "ok" } else { "error" })
+                                    .with_detail("file", name.clone())
+                                    .with_detail("note", note.clone()),
+                                );
+                                self.ctx.send_input(Message::PrintResult {
+                                    id: *id,
+                                    ok,
+                                    note: note.clone(),
+                                });
+                                self.push_log(if ok {
+                                    format!("Документ «{name}» отправлен на печать")
+                                } else {
+                                    format!("Не удалось напечатать «{name}»: {note}")
+                                });
+                                if ok {
+                                    done.push(*id);
+                                }
+                            }
+                            if ui.button("Удалить").clicked() {
+                                let _ = std::fs::remove_file(path);
+                                done.push(*id);
+                            }
+                        });
+                    }
+                    if !done.is_empty() {
+                        self.prints.retain(|item| !done.contains(&item.id));
                     }
                 });
             }
@@ -990,6 +1245,27 @@ impl App {
                 .small()
                 .weak(),
             );
+            let mut intercept = self.settings.intercept_hotkeys;
+            if ui
+                .checkbox(
+                    &mut intercept,
+                    "Перехватывать локальные горячие клавиши (Alt+Tab, Win, Ctrl+Alt+Del)",
+                )
+                .changed()
+            {
+                self.settings.intercept_hotkeys = intercept;
+                hotkeys::set_enabled(intercept && self.session_active());
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Пока галочка включена и окно Free-Desk активно, клавиши уходят на \
+                     удалённый ПК физическими скан-кодами: Alt+Tab, Win+D, Win+L работают \
+                     там, а не на этом компьютере. Ctrl+Alt+Del отправляется отдельной \
+                     командой и требует прав администратора на удалённой стороне.",
+                )
+                .small()
+                .weak(),
+            );
             let mut allow = self.settings.allow_input_by_default;
             if ui
                 .checkbox(&mut allow, "Разрешать ввод с удалённого компьютера сразу")
@@ -998,6 +1274,75 @@ impl App {
                 self.settings.allow_input_by_default = allow;
                 self.ctx.input_allowed.store(allow, Ordering::SeqCst);
             }
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Профиль прав для подключений").strong());
+            let current = freodesk_core::permissions::ProfileKind::from_u8(self.settings.profile_kind);
+            let mut chosen = current;
+            egui::ComboBox::from_id_source("profile_kind")
+                .selected_text(current.title())
+                .show_ui(ui, |ui| {
+                    for kind in freodesk_core::permissions::ProfileKind::ALL {
+                        ui.selectable_value(&mut chosen, kind, kind.title());
+                    }
+                });
+            let mut changed = chosen != current;
+            if changed {
+                self.settings.profile_kind = chosen.to_u8();
+                if chosen != freodesk_core::permissions::ProfileKind::Custom {
+                    self.settings.custom_permissions = chosen.permissions().bits();
+                }
+            }
+            if chosen == freodesk_core::permissions::ProfileKind::Custom {
+                use freodesk_core::permissions::PermissionSet;
+                let mut bits = PermissionSet::from_bits(self.settings.custom_permissions);
+                let mut flags = [
+                    ("Смотреть экран", PermissionSet::VIEW_SCREEN),
+                    ("Управлять мышью и клавиатурой", PermissionSet::CONTROL_INPUT),
+                    ("Читать буфер обмена", PermissionSet::CLIPBOARD_READ),
+                    ("Писать в буфер обмена", PermissionSet::CLIPBOARD_WRITE),
+                    ("Передавать файлы", PermissionSet::FILE_TRANSFER),
+                    ("Передавать звук", PermissionSet::AUDIO),
+                    ("Печатать на принтере оператора", PermissionSet::PRINT),
+                    ("Служебные клавиши (Ctrl+Alt+Del)", PermissionSet::SPECIAL_KEYS),
+                    ("Горячие клавиши", PermissionSet::HOTKEYS),
+                ];
+                for (title, flag) in flags.iter_mut() {
+                    let mut on = bits.has(*flag);
+                    if ui.checkbox(&mut on, *title).changed() {
+                        bits = if on {
+                            bits.with(*flag)
+                        } else {
+                            bits.without(*flag)
+                        };
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.settings.custom_permissions = bits.bits();
+                }
+            }
+            if changed {
+                self.ctx.set_grant(self.settings.permission_profile());
+                self.ctx.save();
+            }
+            let profile = self.settings.permission_profile();
+            ui.label(
+                egui::RichText::new(format!("Разрешено: {}", profile.permissions.describe()))
+                    .small()
+                    .weak(),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Профиль действует на новые подключения к этому компьютеру. Только просмотр \
+                     закрывает ввод, файлы, печать и горячие клавиши; агент проверяет каждое \
+                     действие сам, поэтому запрет не зависит от версии клиента.",
+                )
+                .small()
+                .weak(),
+            );
         });
 
         ui.add_space(8.0);
@@ -1021,6 +1366,381 @@ impl App {
                 .small()
                 .weak(),
             );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Печать оператору").strong());
+            let mut allow = self.settings.allow_print;
+            if ui
+                .checkbox(
+                    &mut allow,
+                    "Разрешить печать документов с этого ПК на принтер оператора",
+                )
+                .changed()
+            {
+                self.settings.allow_print = allow;
+                self.ctx.save();
+            }
+            ui.label(
+                egui::RichText::new(
+                    "По умолчанию выключено. Кроме этой галочки нужно право «печать» в \
+                     профиле прав — без него задание не уйдёт даже при включённой галочке.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Установить принтер «Free-Desk Printer»").clicked() {
+                    match printing::install_virtual_printer() {
+                        Ok(text) => self.push_log(format!(
+                            "Принтер «{}» готов: {}",
+                            printing::PRINTER_NAME,
+                            text.trim()
+                        )),
+                        Err(e) => self.push_log(format!(
+                            "Не удалось установить принтер: {e}. Запустите Free-Desk от имени \
+                             администратора."
+                        )),
+                    }
+                }
+                if ui.button("Открыть папку заданий").clicked() {
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("explorer")
+                            .arg(printing::spool_dir())
+                            .spawn();
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "Папка заданий: {} — всё, что печатается на «{}», появляется здесь и \
+                     уходит оператору во время сессии.",
+                    printing::spool_dir().display(),
+                    printing::PRINTER_NAME
+                ))
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("SSO (необязательно)").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Если сервер включает SSO, без токена он не зарегистрирует устройство. \
+                     Получите токен у провайдера (браузер, страница входа) и вставьте его сюда — \
+                     сервер сам проверит токен и определит роль. ID и PIN продолжают работать \
+                     как раньше: SSO ничего не заменяет, только добавляет проверку.",
+                )
+                .small()
+                .weak(),
+            );
+            let mut token = self.settings.sso_token.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut token)
+                        .hint_text("access token провайдера SSO")
+                        .password(true)
+                        .desired_width(320.0),
+                )
+                .changed()
+            {
+                self.settings.sso_token = token.trim().to_string();
+                self.ctx.save();
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Токен хранится в freodesk.json рядом с программой. Берите короткоживущий \
+                     токен и удаляйте его из настроек после работы.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Устройства и условный доступ").strong());
+            let registry = devices::snapshot();
+            if registry.devices.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "Пока никто не подключался: список появится после первого подключения.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            } else {
+                let mut changed = false;
+                for device in registry.devices.iter().take(12) {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{} — ID {}, {}, {}",
+                            device.label(),
+                            id::format_id(device.id),
+                            device.state.title(),
+                            if device.last_ip.is_empty() {
+                                "адрес неизвестен".to_string()
+                            } else {
+                                device.last_ip.clone()
+                            }
+                        ));
+                        let mut state = device.state;
+                        egui::ComboBox::from_id_source(format!("dev_state_{}", device.id))
+                            .selected_text(state.title())
+                            .show_ui(ui, |ui| {
+                                for option in
+                                    [TrustState::Unknown, TrustState::Trusted, TrustState::Blocked]
+                                {
+                                    ui.selectable_value(&mut state, option, option.title());
+                                }
+                            });
+                        if state != device.state {
+                            devices::set_trust(device.id, state);
+                            audit::record(
+                                freodesk_core::audit::AuditRecord::new(
+                                    if state == TrustState::Blocked {
+                                        freodesk_core::audit::AuditEvent::DeviceRevoke
+                                    } else {
+                                        freodesk_core::audit::AuditEvent::DeviceTrust
+                                    },
+                                    audit::session(),
+                                    "владелец ПК",
+                                )
+                                .with_device(id::format_id(device.id))
+                                .with_detail("state", state.title()),
+                            );
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("теги:").small());
+                        let mut tags = device.tags.join(", ");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut tags).desired_width(180.0))
+                            .changed()
+                        {
+                            let list: Vec<String> = tags
+                                .split(',')
+                                .map(|item| item.trim().to_string())
+                                .filter(|item| !item.is_empty())
+                                .collect();
+                            devices::set_meta(device.id, list, device.group.clone());
+                        }
+                        ui.label(egui::RichText::new("группа:").small());
+                        let mut group = device.group.clone();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut group).desired_width(120.0))
+                            .changed()
+                        {
+                            devices::set_meta(device.id, device.tags.clone(), group);
+                        }
+                    });
+                }
+                if changed {
+                    self.push_log("Состояние устройства изменено".to_string());
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Политика доступа").strong());
+            let mut policy = self.policy.clone();
+            let mut dirty = false;
+            if ui
+                .checkbox(&mut policy.enabled, "Проверять условия доступа")
+                .changed()
+            {
+                dirty = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("ОС:").small());
+                let mut allow_os = policy.allow_os.join(", ");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut allow_os)
+                            .hint_text("windows, android")
+                            .desired_width(200.0),
+                    )
+                    .changed()
+                {
+                    policy.allow_os = allow_os
+                        .split(',')
+                        .map(|item| item.trim().to_lowercase())
+                        .filter(|item| !item.is_empty())
+                        .collect();
+                    dirty = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Минимальная версия клиента:").small());
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut policy.min_version)
+                            .hint_text("0.4.0")
+                            .desired_width(90.0),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Адреса:").small());
+                let mut allow_ips = policy.allow_ips.join(", ");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut allow_ips)
+                            .hint_text("192.168., 10.0.0.")
+                            .desired_width(200.0),
+                    )
+                    .changed()
+                {
+                    policy.allow_ips = allow_ips
+                        .split(',')
+                        .map(|item| item.trim().to_string())
+                        .filter(|item| !item.is_empty())
+                        .collect();
+                    dirty = true;
+                }
+            });
+            let mut hours_on = policy.hours.is_some();
+            if ui.checkbox(&mut hours_on, "Только в заданные часы").changed() {
+                policy.hours = if hours_on { Some((9, 18)) } else { None };
+                dirty = true;
+            }
+            if let Some((from, to)) = policy.hours {
+                let mut range = (from, to);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut range.0, 0..=23).text("с"));
+                    ui.add(egui::Slider::new(&mut range.1, 0..=24).text("до"));
+                });
+                if range != (from, to) {
+                    policy.hours = Some(range);
+                    dirty = true;
+                }
+            }
+            if ui
+                .checkbox(&mut policy.require_sso, "Требовать вход через SSO")
+                .changed()
+            {
+                dirty = true;
+            }
+            let mut action = policy.on_mismatch;
+            egui::ComboBox::from_id_source("policy_action")
+                .selected_text(action.title())
+                .show_ui(ui, |ui| {
+                    for option in [MismatchAction::Deny, MismatchAction::ViewOnly] {
+                        ui.selectable_value(&mut action, option, option.title());
+                    }
+                });
+            if action != policy.on_mismatch {
+                policy.on_mismatch = action;
+                dirty = true;
+            }
+            if dirty {
+                self.policy = policy.clone();
+                devices::set_policy(policy);
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Условия проверяются при подключении: ОС, версия клиента, адрес и время \
+                     суток. При несоответствии устройство либо не подключается, либо получает \
+                     только просмотр — оба случая пишутся в журнал. Заблокированное в списке \
+                     устройство не подключается даже с верным PIN.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Журнал событий").strong());
+            let mut enabled = self.settings.audit_enabled;
+            if ui
+                .checkbox(
+                    &mut enabled,
+                    "Вести журнал (audit.jsonl рядом с программой)",
+                )
+                .changed()
+            {
+                self.settings.audit_enabled = enabled;
+                if enabled {
+                    audit::init(
+                        config::app_dir(),
+                        self.settings.audit_max_mb.max(1) * 1024 * 1024,
+                        self.settings.audit_retention_days,
+                    );
+                } else {
+                    audit::disable();
+                }
+                self.ctx.save();
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.settings.audit_max_mb, 1..=64)
+                        .text("МБ до ротации"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.audit_retention_days, 0..=365)
+                        .text("дней хранения"),
+                );
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Пишутся только факты: начало и конец сессии, вход и отказ, смена прав, \
+                     файлы, печать, служебные и горячие клавиши, доверие к устройству. \
+                     Содержимое буфера обмена, файлов и нажатых клавиш не записывается никогда.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Открыть папку").clicked() {
+                    if let Some(dir) = audit::dir() {
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                        }
+                    }
+                }
+                if ui.button("Экспорт JSONL").clicked() {
+                    let dest = files::download_dir().join(format!(
+                        "freodesk-audit-{}.jsonl",
+                        freodesk_core::audit::timestamp_now()
+                            .replace(['-', ':'], "")
+                            .replace('T', "-")
+                            .replace('Z', "")
+                    ));
+                    match audit::export(&dest) {
+                        Ok(lines) => self.push_log(format!(
+                            "Журнал выгружен: {} строк в {}",
+                            lines,
+                            dest.display()
+                        )),
+                        Err(e) => self.push_log(format!("Не удалось выгрузить журнал: {e}")),
+                    }
+                }
+            });
+            let records = audit::recent(15);
+            if records.is_empty() {
+                ui.label(egui::RichText::new("Записей пока нет").small().weak());
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for record in records.iter().rev() {
+                            ui.label(egui::RichText::new(record.summary()).small().monospace());
+                        }
+                    });
+            }
         });
 
         ui.add_space(8.0);
@@ -1553,6 +2273,13 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, egui_ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Перехват горячих клавиш живёт только во время сессии и не в режиме просмотра:
+        // иначе клавиатура этого компьютера осталась бы «глухой».
+        hotkeys::set_enabled(
+            self.settings.intercept_hotkeys
+                && self.session_active()
+                && !self.ctx.view_only.load(Ordering::SeqCst),
+        );
         self.drain_events(egui_ctx);
         self.draw_header(egui_ctx);
         self.draw_logs(egui_ctx);

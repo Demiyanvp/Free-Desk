@@ -23,11 +23,27 @@ pub type RelayWaiter = oneshot::Sender<TcpStream>;
 pub struct State {
     peers: Mutex<HashMap<u32, Peer>>,
     relay_waiters: Mutex<HashMap<u32, Vec<RelayWaiter>>>,
+    /// Роль SSO по ID устройства: `sub` и роль, ничего больше.
+    roles: Mutex<HashMap<u32, (String, String)>>,
 }
 
 impl State {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Запомнить результат проверки SSO для устройства.
+    pub async fn set_sso(&self, id: u32, sub: String, role: String) {
+        self.roles.lock().await.insert(id, (sub, role));
+    }
+
+    /// Роль SSO устройства (`viewer` / `operator` / `admin`), если проверка была.
+    pub async fn sso_role(&self, id: u32) -> Option<String> {
+        self.roles
+            .lock()
+            .await
+            .get(&id)
+            .map(|(_, role)| role.clone())
     }
 
     pub async fn register(
