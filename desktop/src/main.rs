@@ -13,6 +13,7 @@ mod config;
 mod ctx;
 mod files;
 mod history;
+mod hotkeys;
 mod host;
 mod input;
 mod overlay;

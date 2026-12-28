@@ -76,6 +76,9 @@ pub struct Config {
     /// Задержка возврата управления владельцу ПК, мс.
     #[serde(default = "default_return_delay")]
     pub owner_return_delay_ms: u64,
+    /// Перехватывать локальные горячие клавиши и отправлять их на удалённый ПК.
+    #[serde(default)]
+    pub intercept_hotkeys: bool,
     /// Передавать звук с этого компьютера подключённым клиентам.
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
@@ -120,6 +123,7 @@ impl Config {
             fps: default_fps(),
             quality: default_quality(),
             owner_return_delay_ms: default_return_delay(),
+            intercept_hotkeys: false,
             audio_enabled: true,
             allow_input_by_default: true,
             accept_lan: true,

@@ -81,6 +81,7 @@ class MainActivity : Activity(), ScreenView.Listener {
     private lateinit var controlBox: CheckBox
     private lateinit var audioBox: CheckBox
     private lateinit var soundButton: Button
+    private lateinit var keysScroll: HorizontalScrollView
     private var lastStatus = ""
     private var screenLabel = ""
     private val audioRunning = AtomicBoolean(true)
@@ -336,6 +337,41 @@ class MainActivity : Activity(), ScreenView.Listener {
         addKeyButton(keys, "←", 0x25, false)
         addKeyButton(keys, "→", 0x27, false)
         addKeyButton(keys, "F5", 0x74, false)
+        // Полный ряд F1–F12: без них не добраться до меню и настроек программ.
+        for (index in 1..12) {
+            if (index == 5) continue
+            addKeyButton(keys, "F$index", 0x6F + index, false)
+        }
+        // Готовые сочетания — одним нажатием.
+        val presets = listOf(
+            "Ctrl+C" to intArrayOf(0x11, 0x43),
+            "Ctrl+V" to intArrayOf(0x11, 0x56),
+            "Ctrl+X" to intArrayOf(0x11, 0x58),
+            "Ctrl+A" to intArrayOf(0x11, 0x41),
+            "Ctrl+Z" to intArrayOf(0x11, 0x5A),
+            "Ctrl+S" to intArrayOf(0x11, 0x53),
+            "Alt+Tab" to intArrayOf(0x12, 0x09),
+            "Alt+F4" to intArrayOf(0x12, 0x73),
+            "Win+D" to intArrayOf(0x5B, 0x44),
+            "Win+R" to intArrayOf(0x5B, 0x52),
+            "Ctrl+Shift+Esc" to intArrayOf(0x11, 0x10, 0x1B)
+        )
+        for ((label, combo) in presets) {
+            val presetButton = Button(this)
+            presetButton.text = label
+            presetButton.textSize = 11f
+            presetButton.isAllCaps = false
+            presetButton.setTextColor(Color.WHITE)
+            presetButton.setBackgroundColor(0xFF2A4C63.toInt())
+            presetButton.setPadding(dp(8), 0, dp(8), 0)
+            val presetParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(42)
+            )
+            presetParams.setMargins(dp(2), 0, dp(2), 0)
+            keys.addView(presetButton, presetParams)
+            presetButton.setOnClickListener { sendCombo(combo) }
+        }
         val cadButton = Button(this)
         cadButton.text = "Ctrl+Alt+Del"
         cadButton.textSize = 12f
@@ -352,6 +388,7 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         keys.addView(cadButton, LinearLayout.LayoutParams(dp(120), dp(40)))
         scroll.addView(keys)
+        keysScroll = scroll
         root.addView(
             scroll,
             LinearLayout.LayoutParams(
@@ -387,6 +424,16 @@ class MainActivity : Activity(), ScreenView.Listener {
         clipboardButton.isAllCaps = false
         clipboardButton.setOnClickListener { sendClipboard() }
         bottom.addView(clipboardButton, LinearLayout.LayoutParams(0, dp(44), 1f))
+
+        val keysToggle = Button(this)
+        keysToggle.text = "⌨ Панель"
+        keysToggle.textSize = 11f
+        keysToggle.isAllCaps = false
+        keysToggle.setOnClickListener {
+            keysScroll.visibility =
+                if (keysScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        bottom.addView(keysToggle, LinearLayout.LayoutParams(0, dp(44), 1f))
 
         soundButton = Button(this)
         soundButton.text = "🔊 Звук"
@@ -584,6 +631,27 @@ class MainActivity : Activity(), ScreenView.Listener {
             }
             modifierState[vk] = false
             modifierButtons[vk]?.setBackgroundColor(0xFF333A44.toInt())
+        }
+    }
+
+    /** Отправить сочетание: модификаторы, клавиша, отпускание в обратном порядке. */
+    private fun sendCombo(vks: IntArray) {
+        val h = handle
+        if (h == 0L) {
+            status("Нет подключения")
+            return
+        }
+        if (vks.isEmpty()) return
+        releaseModifiers()
+        val modifiers = vks.dropLast(1)
+        val key = vks.last()
+        for (modifier in modifiers) {
+            Native.keyEvent(h, modifier, true, 0)
+        }
+        Native.keyEvent(h, key, true, 0)
+        Native.keyEvent(h, key, false, 0)
+        for (modifier in modifiers.reversed()) {
+            Native.keyEvent(h, modifier, false, 0)
         }
     }
 

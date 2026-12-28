@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::ctx::{ApprovalRequestUi, Ctx, FrameData, UiEvent};
 use crate::files;
 use crate::history;
+use crate::hotkeys;
 use crate::host;
 use freodesk_core::id;
 use freodesk_core::protocol::Message;
@@ -109,6 +110,43 @@ impl App {
             trust_input: String::new(),
             approval_trust: false,
         };
+        // Перехват горячих клавиш: клавиши уходят на удалённый ПК скан-кодами.
+        {
+            let ctx_hot = app.ctx.clone();
+            hotkeys::start(Box::new(move |event: hotkeys::HookEvent| match event {
+                hotkeys::HookEvent::Scan {
+                    scan,
+                    extended,
+                    down,
+                } => {
+                    ctx_hot.send_input(Message::ScanKey {
+                        scan_code: scan,
+                        flags: if extended {
+                            freodesk_core::protocol::scan_flags::EXTENDED
+                        } else {
+                            0
+                        },
+                        down,
+                    });
+                }
+                hotkeys::HookEvent::Special(kind) => {
+                    // Отпускаем модификаторы на удалённой стороне и шлём служебную команду.
+                    ctx_hot.send_input(Message::ScanKey {
+                        scan_code: 0x1D,
+                        flags: 0,
+                        down: false,
+                    });
+                    ctx_hot.send_input(Message::ScanKey {
+                        scan_code: 0x38,
+                        flags: 0,
+                        down: false,
+                    });
+                    ctx_hot.send_input(Message::SpecialKey { kind });
+                }
+            }));
+            hotkeys::set_enabled(app.settings.intercept_hotkeys && app.session_active());
+        }
+
         app.push_log(format!(
             "Ваш ID: {}. Настройки хранятся в файле freodesk.json рядом с программой.",
             id::format_id(cfg.id)
@@ -1011,6 +1049,27 @@ impl App {
                 .small()
                 .weak(),
             );
+            let mut intercept = self.settings.intercept_hotkeys;
+            if ui
+                .checkbox(
+                    &mut intercept,
+                    "Перехватывать локальные горячие клавиши (Alt+Tab, Win, Ctrl+Alt+Del)",
+                )
+                .changed()
+            {
+                self.settings.intercept_hotkeys = intercept;
+                hotkeys::set_enabled(intercept && self.session_active());
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Пока галочка включена и окно Free-Desk активно, клавиши уходят на \
+                     удалённый ПК физическими скан-кодами: Alt+Tab, Win+D, Win+L работают \
+                     там, а не на этом компьютере. Ctrl+Alt+Del отправляется отдельной \
+                     командой и требует прав администратора на удалённой стороне.",
+                )
+                .small()
+                .weak(),
+            );
             let mut allow = self.settings.allow_input_by_default;
             if ui
                 .checkbox(&mut allow, "Разрешать ввод с удалённого компьютера сразу")
@@ -1574,6 +1633,13 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, egui_ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Перехват горячих клавиш живёт только во время сессии и не в режиме просмотра:
+        // иначе клавиатура этого компьютера осталась бы «глухой».
+        hotkeys::set_enabled(
+            self.settings.intercept_hotkeys
+                && self.session_active()
+                && !self.ctx.view_only.load(Ordering::SeqCst),
+        );
         self.drain_events(egui_ctx);
         self.draw_header(egui_ctx);
         self.draw_logs(egui_ctx);
