@@ -22,17 +22,20 @@ pub struct AudioChunk {
 /// Длительность одного куска звука.
 pub const CHUNK_MS: u32 = 20;
 
+/// Куда сообщать о состоянии захвата звука.
+pub type AudioLog = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Начать захват звука в отдельном потоке; куски уходят в `send`.
-pub fn start_capture(stop: Arc<AtomicBool>, send: Sender<AudioChunk>) {
+pub fn start_capture(stop: Arc<AtomicBool>, send: Sender<AudioChunk>, log: AudioLog) {
     #[cfg(windows)]
     {
         let _ = std::thread::Builder::new()
             .name("freodesk-audio-capture".to_string())
-            .spawn(move || platform::capture(stop, send));
+            .spawn(move || platform::capture(stop, send, log));
     }
     #[cfg(not(windows))]
     {
-        let _ = (stop, send);
+        let _ = (stop, send, log);
     }
 }
 
@@ -204,13 +207,19 @@ mod platform {
     }
 
     /// Захват системного звука (то, что играет компьютер).
-    pub fn capture(stop: Arc<AtomicBool>, send: TokioSender<AudioChunk>) {
+    pub fn capture(
+        stop: Arc<AtomicBool>,
+        send: TokioSender<AudioChunk>,
+        log: super::AudioLog,
+    ) {
         unsafe {
             let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
             // 0x80010106 (RPC_E_CHANGED_MODE) — COM уже инициализирован в другом режиме.
             let initialized = hr >= 0;
-            if let Err(e) = capture_loop(&stop, &send) {
-                eprintln!("Звук недоступен: {e}");
+            let logger = log.as_ref();
+            match capture_loop(&stop, &send, logger) {
+                Ok(()) => logger("Захват звука остановлен".to_string()),
+                Err(e) => logger(format!("Звук недоступен: {e}")),
             }
             if initialized {
                 CoUninitialize();
@@ -221,6 +230,7 @@ mod platform {
     unsafe fn capture_loop(
         stop: &AtomicBool,
         send: &TokioSender<AudioChunk>,
+        log: &dyn Fn(String),
     ) -> Result<(), String> {
         let mut enumerator: *mut c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
@@ -315,6 +325,7 @@ mod platform {
         let get_buffer: GetBufferFn = method(capture_client, 3);
         let release_buffer: ReleaseBufferFn = method(capture_client, 4);
 
+        let mut told_first = false;
         let mut channels = format.channels as usize;
         let mut sample_rate = format.samples_per_sec;
         let block_align = format.block_align.max(1) as usize;
@@ -378,6 +389,10 @@ mod platform {
                     channels: channels as u8,
                     pcm,
                 };
+                if !told_first {
+                    told_first = true;
+                    log("Захват звука с компьютера запущен".to_string());
+                }
                 match send.try_send(chunk) {
                     Ok(()) => {}
                     // Канал заполнен — кусок пропускаем, чтобы звук не отставал.

@@ -431,7 +431,17 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     // Пока клиент не попросил звук, ничего не отправляем.
     let audio_on = Arc::new(AtomicBool::new(false));
     let (audio_tx, mut audio_rx) = mpsc::channel::<audio::AudioChunk>(8);
-    audio::start_capture(audio_stop.clone(), audio_tx);
+    // Захват звука запускается при первом запросе от клиента: если звук не нужен,
+    // звуковое устройство вообще не трогаем.
+    let audio_hook = Arc::new(AudioHook {
+        tx: audio_tx,
+        stop: audio_stop.clone(),
+        started: Arc::new(AtomicBool::new(false)),
+        log: {
+            let ctx_log = ctx.clone();
+            Arc::new(move |text: String| ctx_log.log(text))
+        },
+    });
     let ctx_audio = ctx.clone();
     let writer_audio = writer.clone();
     let audio_on_task = audio_on.clone();
@@ -478,6 +488,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         &guard,
         &client_control,
         &audio_on,
+        &audio_hook,
     )
     .await;
 
@@ -495,6 +506,22 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         reason: reason.clone(),
     });
     ctx.log(format!("Сессия завершена: {reason}"));
+}
+
+/// Запуск захвата звука по требованию клиента.
+struct AudioHook {
+    tx: mpsc::Sender<audio::AudioChunk>,
+    stop: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    log: audio::AudioLog,
+}
+
+impl AudioHook {
+    fn ensure_started(&self) {
+        if !self.started.swap(true, Ordering::SeqCst) {
+            audio::start_capture(self.stop.clone(), self.tx.clone(), self.log.clone());
+        }
+    }
 }
 
 /// Общее состояние управления между обработчиком ввода и сторожем владельца.
@@ -735,6 +762,7 @@ async fn input_loop(
     guard: &Arc<ControlGuard>,
     client_control: &Arc<AtomicBool>,
     audio_on: &Arc<AtomicBool>,
+    audio_hook: &Arc<AudioHook>,
 ) -> String {
     let mut reason = "соединение закрыто удалённой стороной".to_string();
     loop {
@@ -831,6 +859,9 @@ async fn input_loop(
                 let host_allows = ctx.audio_enabled.load(Ordering::SeqCst);
                 let now_on = want && host_allows;
                 audio_on.store(now_on, Ordering::SeqCst);
+                if now_on {
+                    audio_hook.ensure_started();
+                }
                 if want && !host_allows {
                     ctx.log(
                         "Клиент просит звук, но передача звука выключена в настройках"
