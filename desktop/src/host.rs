@@ -254,8 +254,14 @@ async fn signaling_session(
     let mut client = SignalingClient::connect(&cfg.signal_addr())
         .await
         .map_err(|e| format!("не удалось подключиться к {}: {e}", cfg.signal_addr()))?;
+    // Токен SSO (если задан в настройках) уходит вместе с регистрацией.
+    let sso_token = if cfg.sso_token.trim().is_empty() {
+        None
+    } else {
+        Some(cfg.sso_token.clone())
+    };
     let reg = client
-        .register(cfg.id, "tcp")
+        .register(cfg.id, "tcp", sso_token.as_deref())
         .await
         .map_err(|e| format!("ошибка регистрации: {e}"))?;
     if reg.get("ok").and_then(|v| v.as_bool()) != Some(true) {

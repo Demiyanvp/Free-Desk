@@ -192,9 +192,10 @@ impl Sso {
         let url = self.cfg.userinfo_url.clone();
         let claim = self.cfg.groups_claim.clone();
         let token = token.trim().to_string();
+        let bearer = token.clone();
         let response = tokio::task::spawn_blocking(move || {
             ureq::get(&url)
-                .set("Authorization", &format!("Bearer {token}"))
+                .set("Authorization", &format!("Bearer {bearer}"))
                 .set("Accept", "application/json")
                 .timeout(std::time::Duration::from_secs(10))
                 .call()
