@@ -216,9 +216,10 @@ mod platform {
             let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
             // 0x80010106 (RPC_E_CHANGED_MODE) — COM уже инициализирован в другом режиме.
             let initialized = hr >= 0;
-            match capture_loop(&stop, &send) {
-                Ok(()) => log("Захват звука остановлен".to_string()),
-                Err(e) => log(format!("Звук недоступен: {e}")),
+            let logger = log.as_ref();
+            match capture_loop(&stop, &send, logger) {
+                Ok(()) => logger("Захват звука остановлен".to_string()),
+                Err(e) => logger(format!("Звук недоступен: {e}")),
             }
             if initialized {
                 CoUninitialize();
@@ -229,6 +230,7 @@ mod platform {
     unsafe fn capture_loop(
         stop: &AtomicBool,
         send: &TokioSender<AudioChunk>,
+        log: &dyn Fn(String),
     ) -> Result<(), String> {
         let mut enumerator: *mut c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
