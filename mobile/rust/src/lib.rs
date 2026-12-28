@@ -4,10 +4,12 @@
 //! в разных версиях окружения), кадры экрана — как один массив байтов:
 //! `[u64 seq][u16 ширина][u16 высота][u16 курсор X][u16 курсор Y][u8 форма][JPEG…]`.
 
+mod files;
+
 use freodesk_core::client::{self, ServerAddr, Target};
 use freodesk_core::protocol::Message;
 use jni::objects::{JByteArray, JClass, JObject};
-use jni::sys::{jboolean, jbyteArray, jint, jlong};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -30,8 +32,9 @@ impl Default for FrameSlot {
     }
 }
 
-/// Сколько звука держим в буфере, байт (примерно полсекунды стерео 48 кГц).
-const AUDIO_LIMIT: usize = 96_000;
+/// Сколько звука держим в буфере, байт (примерно 120 мс стерео 48 кГц):
+/// лучше потерять кусок, чем отставать от картинки.
+const AUDIO_LIMIT: usize = 24_000;
 
 /// Буфер принятого звука: куски (частота, каналы, 16-битные отсчёты).
 #[derive(Default)]
@@ -218,6 +221,18 @@ fn start(
                     }
                     Ok(Message::Ping { ts }) => {
                         let _ = writer.lock().await.send(&Message::Pong { ts }).await;
+                    }
+                    Ok(Message::FileStart { id, name, size }) => {
+                        files::begin(id, &name, size);
+                    }
+                    Ok(Message::FileChunk { id, data }) => {
+                        files::write(id, &data);
+                    }
+                    Ok(Message::FileEnd { id }) => {
+                        files::finish(id);
+                    }
+                    Ok(Message::FileCancel { id, .. }) => {
+                        files::cancel(id);
                     }
                     Ok(Message::AudioFrame {
                         sample_rate,
@@ -478,6 +493,119 @@ pub extern "system" fn Java_ru_freodesk_mobile_Native_setClipboard<'local>(
     let text = byte_string(&mut env, &text);
     if let Some(s) = session_of(handle as i64) {
         let _ = s.input.try_send(Message::ClipboardText { text });
+    }
+}
+
+/// Папка, в которую складывать принятые файлы (задаёт приложение).
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_setFilesDir(
+    mut env: JNIEnv,
+    _class: JClass,
+    dir: JByteArray,
+) {
+    let path = byte_string(&mut env, &dir);
+    if !path.is_empty() {
+        files::set_dir(path);
+    }
+}
+
+/// Очередное сообщение о файлах (или null).
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_pollFileEvent(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    match files::take_event() {
+        Some(text) => match env.new_string(text) {
+            Ok(value) => value.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Начать отправку файла на компьютер. Возвращает номер передачи.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_sendFileStart(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    name: JByteArray,
+    size: jlong,
+) -> jint {
+    let name = byte_string(&mut env, &name);
+    let session = match session_of(handle as i64) {
+        Some(s) => s,
+        None => return 0,
+    };
+    let id = files::next_id();
+    let message = Message::FileStart {
+        id,
+        name,
+        size: size.max(0) as u64,
+    };
+    if session.input.try_send(message).is_err() {
+        return 0;
+    }
+    id as jint
+}
+
+/// Отправить кусок файла. Возвращает true, если кусок ушёл.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_sendFileChunk(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    id: jint,
+    data: JByteArray,
+) -> jboolean {
+    let session = match session_of(handle as i64) {
+        Some(s) => s,
+        None => return 0,
+    };
+    let bytes = match env.convert_byte_array(&data) {
+        Ok(value) => value,
+        Err(_) => return 0,
+    };
+    // blocking_send притормаживает поток чтения файла, если сеть не успевает:
+    // куски не теряются, файл не портится.
+    match session
+        .input
+        .blocking_send(Message::FileChunk { id: id as u32, data: bytes })
+    {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
+/// Завершить отправку файла.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_sendFileEnd(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    id: jint,
+) {
+    if let Some(session) = session_of(handle as i64) {
+        let _ = session
+            .input
+            .try_send(Message::FileEnd { id: id as u32 });
+    }
+}
+
+/// Отменить отправку файла.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_sendFileCancel(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    id: jint,
+) {
+    if let Some(session) = session_of(handle as i64) {
+        let _ = session.input.try_send(Message::FileCancel {
+            id: id as u32,
+            reason: 0,
+        });
     }
 }
 

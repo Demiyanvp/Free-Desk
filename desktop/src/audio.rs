@@ -431,7 +431,8 @@ mod platform {
     const WHDR_DONE: u32 = 0x0000_0001;
     const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
     const WAVE_FORMAT_PCM: u16 = 1;
-    const MAX_PENDING: usize = 4;
+    /// Небольшой запас буферов сглаживает рывки сети (~160 мс).
+    const MAX_PENDING: usize = 8;
 
     #[repr(C)]
     struct WaveHdr {

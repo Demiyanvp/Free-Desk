@@ -134,8 +134,7 @@ class ScreenView(context: Context) : View(context) {
     fun setRemoteCursor(x: Int, y: Int) {
         lastIncomingCursorX = x
         lastIncomingCursorY = y
-        val idle = System.currentTimeMillis() - lastPointerAt > 3000
-        if (mode == Mode.ZOOM || (mode == Mode.VIEW && idle)) {
+        if (mode == Mode.ZOOM || mode == Mode.VIEW) {
             cursorX = x.toFloat()
             cursorY = y.toFloat()
             invalidate()
@@ -226,12 +225,11 @@ class ScreenView(context: Context) : View(context) {
         if (rect.width() <= 1f || rect.height() <= 1f) return
         val rx = ((x - rect.left) / rect.width() * remoteW).toInt().coerceIn(0, remoteW - 1)
         val ry = ((y - rect.top) / rect.height() * remoteH).toInt().coerceIn(0, remoteH - 1)
-        if (mode == Mode.ZOOM) return
+        // В «Просмотре» и «Масштабе» не отправляем ничего: это чистое наблюдение,
+        // курсор на экране телефона — настоящий курсор ПК из кадров.
+        if (mode == Mode.ZOOM || mode == Mode.VIEW) return
         cursorX = rx.toFloat()
         cursorY = ry.toFloat()
-        lastPointerAt = System.currentTimeMillis()
-        // В режиме «Просмотр» уходит только положение указателя: хост его не
-        // применяет, но рисует виртуальную мышь на своём экране.
         listener?.onMove(rx, ry)
         invalidate()
     }
@@ -310,8 +308,6 @@ class ScreenView(context: Context) : View(context) {
                     leftDown = true
                     sendAbsolute(event.x, event.y, rect)
                     listener?.onButton(0, true)
-                } else if (mode == Mode.VIEW) {
-                    sendAbsolute(event.x, event.y, rect)
                 }
             }
 

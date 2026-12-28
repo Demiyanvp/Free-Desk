@@ -46,6 +46,17 @@ pub const MSG_PUNCH: u8 = 0x13;
 pub const MSG_AUDIO_FRAME: u8 = 0x14;
 /// Клиент просит присылать/не присылать звук.
 pub const MSG_AUDIO_REQUEST: u8 = 0x15;
+/// Начало передачи файла: идентификатор, имя, размер.
+pub const MSG_FILE_START: u8 = 0x16;
+/// Кусок файла.
+pub const MSG_FILE_CHUNK: u8 = 0x17;
+/// Передача файла завершена.
+pub const MSG_FILE_END: u8 = 0x18;
+/// Передача файла отменена.
+pub const MSG_FILE_CANCEL: u8 = 0x19;
+
+/// Наибольший размер куска файла за одно сообщение.
+pub const MAX_FILE_CHUNK: usize = 64 * 1024;
 
 /// Режим авторизации на стороне хоста.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +199,26 @@ pub enum Message {
     /// Клиент включает или выключает приём звука.
     AudioRequest {
         want: bool,
+    },
+    /// Начало приёма файла.
+    FileStart {
+        id: u32,
+        name: String,
+        size: u64,
+    },
+    /// Кусок файла.
+    FileChunk {
+        id: u32,
+        data: Vec<u8>,
+    },
+    /// Файл передан полностью.
+    FileEnd {
+        id: u32,
+    },
+    /// Передача отменена (код причины: 0 — отправитель передумал, 1 — ошибка чтения).
+    FileCancel {
+        id: u32,
+        reason: u8,
     },
 }
 
@@ -472,6 +503,27 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             w.u8(MSG_AUDIO_REQUEST);
             w.u8(if *want { 1 } else { 0 });
         }
+        Message::FileStart { id, name, size } => {
+            w.u8(MSG_FILE_START);
+            w.u32_le(*id);
+            w.u64_le(*size);
+            w.string(name);
+        }
+        Message::FileChunk { id, data } => {
+            w.u8(MSG_FILE_CHUNK);
+            w.u32_le(*id);
+            w.u32_le(data.len() as u32);
+            w.bytes(data);
+        }
+        Message::FileEnd { id } => {
+            w.u8(MSG_FILE_END);
+            w.u32_le(*id);
+        }
+        Message::FileCancel { id, reason } => {
+            w.u8(MSG_FILE_CANCEL);
+            w.u32_le(*id);
+            w.u8(*reason);
+        }
     }
     w.finish()
 }
@@ -616,6 +668,26 @@ pub fn decode(body: &[u8]) -> Result<Message, ProtocolError> {
             })
         }
         MSG_AUDIO_REQUEST => Ok(Message::AudioRequest { want: r.u8()? != 0 }),
+        MSG_FILE_START => {
+            let id = r.u32_le()?;
+            let size = r.u64_le()?;
+            let name = r.string()?;
+            Ok(Message::FileStart { id, name, size })
+        }
+        MSG_FILE_CHUNK => {
+            let id = r.u32_le()?;
+            let len = r.u32_le()? as usize;
+            if len > MAX_FILE_CHUNK {
+                return Err(ProtocolError::TooLarge(len as u32));
+            }
+            let data = r.bytes(len)?.to_vec();
+            Ok(Message::FileChunk { id, data })
+        }
+        MSG_FILE_END => Ok(Message::FileEnd { id: r.u32_le()? }),
+        MSG_FILE_CANCEL => Ok(Message::FileCancel {
+            id: r.u32_le()?,
+            reason: r.u8()?,
+        }),
         other => Err(ProtocolError::UnknownType(other)),
     }
 }
@@ -767,6 +839,17 @@ mod tests {
             pcm: vec![0, 1, 2, 3, 250, 251],
         });
         roundtrip(&Message::AudioRequest { want: true });
+        roundtrip(&Message::FileStart {
+            id: 3,
+            name: "отчёт 2026.pdf".to_string(),
+            size: 1_048_576,
+        });
+        roundtrip(&Message::FileChunk {
+            id: 3,
+            data: vec![9, 8, 7, 6],
+        });
+        roundtrip(&Message::FileEnd { id: 3 });
+        roundtrip(&Message::FileCancel { id: 3, reason: 1 });
     }
 
     #[test]

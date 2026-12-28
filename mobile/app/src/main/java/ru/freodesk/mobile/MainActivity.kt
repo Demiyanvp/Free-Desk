@@ -1,16 +1,23 @@
 package ru.freodesk.mobile
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -25,6 +32,7 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -59,6 +67,8 @@ class MainActivity : Activity(), ScreenView.Listener {
     private var lastStatus = ""
     private var screenLabel = ""
     private val audioRunning = AtomicBoolean(true)
+    private val PICK_FILE = 4711
+    private val fileEventsRunning = AtomicBoolean(true)
     private var audioThread: Thread? = null
     @Volatile
     private var soundOn = true
@@ -180,6 +190,22 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         accessRow.addView(audioBox)
         connectPanel.addView(accessRow)
+        val filesRow = LinearLayout(this)
+        filesRow.orientation = LinearLayout.HORIZONTAL
+        val sendFileButton = Button(this)
+        sendFileButton.text = "📎 Отправить файл"
+        sendFileButton.textSize = 11f
+        sendFileButton.isAllCaps = false
+        sendFileButton.setOnClickListener { pickFile() }
+        filesRow.addView(sendFileButton, LinearLayout.LayoutParams(0, dp(40), 1f))
+        val receivedButton = Button(this)
+        receivedButton.text = "📥 Принятые"
+        receivedButton.textSize = 11f
+        receivedButton.isAllCaps = false
+        receivedButton.setOnClickListener { showReceivedFiles() }
+        filesRow.addView(receivedButton, LinearLayout.LayoutParams(0, dp(40), 1f))
+        connectPanel.addView(filesRow)
+
         val accessHint = TextView(this)
         accessHint.text =
             "Без «Управления» сессия идёт в режиме просмотра, без «Звука» звук с ПК не слышно."
@@ -389,6 +415,12 @@ class MainActivity : Activity(), ScreenView.Listener {
 
         setContentView(root)
 
+        // Папка для принятых файлов и опрос сообщений о передаче.
+        val dir = receivedDir()
+        dir.mkdirs()
+        Native.setFilesDir(dir.absolutePath.toByteArray(Charsets.UTF_8))
+        startFileEventLoop()
+
         // Восстанавливаем сохранённые состояния.
         soundOn = audioBox.isChecked
         startAudioLoop()
@@ -578,6 +610,149 @@ class MainActivity : Activity(), ScreenView.Listener {
             lastStatus = text
             statusText.text = text
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Файлы
+    // ------------------------------------------------------------------
+
+    private fun receivedDir(): File =
+        getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+
+    /** Показывает сообщения о передаче файлов из ядра. */
+    private fun startFileEventLoop() {
+        if (fileEventsRunning.get() == false) return
+        val thread = Thread {
+            while (fileEventsRunning.get()) {
+                val text = try {
+                    Native.pollFileEvent()
+                } catch (t: Throwable) {
+                    null
+                }
+                if (text.isNullOrEmpty()) {
+                    Thread.sleep(300)
+                    continue
+                }
+                ui.post { status(text) }
+            }
+        }
+        thread.isDaemon = true
+        thread.start()
+    }
+
+    private fun pickFile() {
+        if (handle == 0L) {
+            status("Сначала подключитесь к компьютеру")
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = "*/*"
+        try {
+            startActivityForResult(intent, PICK_FILE)
+        } catch (t: Throwable) {
+            status("Не удалось открыть выбор файла")
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_FILE || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        val h = handle
+        if (h == 0L) {
+            status("Нет подключения")
+            return
+        }
+        Thread {
+            try {
+                var name = "файл"
+                var size = 0L
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIndex >= 0) name = cursor.getString(nameIndex) ?: name
+                        if (sizeIndex >= 0) size = cursor.getLong(sizeIndex)
+                    }
+                }
+                val id = Native.sendFileStart(h, name.toByteArray(Charsets.UTF_8), size)
+                if (id == 0) {
+                    ui.post { status("Не удалось начать отправку файла") }
+                    return@Thread
+                }
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        val chunk = if (read == buffer.size) buffer else buffer.copyOf(read)
+                        if (!Native.sendFileChunk(h, id, chunk)) break
+                        // Не забиваем канал: управление должно оставаться отзывчивым.
+                        Thread.sleep(2)
+                    }
+                }
+                Native.sendFileEnd(h, id)
+                ui.post { status("Файл отправлен: $name") }
+            } catch (t: Throwable) {
+                ui.post { status("Ошибка отправки файла: ${t.message}") }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun showReceivedFiles() {
+        val dir = receivedDir()
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }
+            ?: emptyList()
+        if (files.isEmpty()) {
+            status("Принятых файлов пока нет")
+            return
+        }
+        val titles = files.map { "${it.name} — ${formatSize(it.length())}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Принятые файлы")
+            .setItems(titles) { _, which ->
+                saveToDownloads(files[which])
+            }
+            .setPositiveButton("Закрыть", null)
+            .show()
+    }
+
+    /** Копирует принятый файл в общую папку «Загрузки», чтобы он был виден везде. */
+    private fun saveToDownloads(file: File) {
+        Thread {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues()
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                    values.put(
+                        MediaStore.MediaColumns.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/Free-Desk"
+                    )
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            file.inputStream().use { input -> input.copyTo(out) }
+                        }
+                        ui.post { status("Сохранено в Загрузки/Free-Desk: " + file.name) }
+                        return@Thread
+                    }
+                }
+                ui.post { status("Файл лежит здесь: " + file.absolutePath) }
+            } catch (t: Throwable) {
+                ui.post { status("Не удалось сохранить файл: " + t.message) }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    private fun formatSize(bytes: Long): String {
+        if (bytes < 1024) return "$bytes Б"
+        val kb = bytes / 1024.0
+        if (kb < 1024) return String.format("%.1f КБ", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024) return String.format("%.1f МБ", mb)
+        return String.format("%.2f ГБ", mb / 1024.0)
     }
 
     // ------------------------------------------------------------------
