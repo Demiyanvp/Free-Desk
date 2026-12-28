@@ -403,6 +403,18 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     let (writer, mut reader) = hs.channel.split();
     let writer = Arc::new(Mutex::new(writer));
 
+    // Очередь отправки из интерфейса хоста (например, файлов) — в тот же канал.
+    let (host_out_tx, mut host_out_rx) = mpsc::channel::<Message>(64);
+    ctx.set_session_out(Some(host_out_tx));
+    let writer_host_out = writer.clone();
+    let host_out_task = tokio::spawn(async move {
+        while let Some(msg) = host_out_rx.recv().await {
+            if writer_host_out.lock().await.send(&msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
     // Виртуальная мышь клиента появляется там, где сейчас курсор ПК.
     let (host_cx, host_cy) = input::cursor_position();
     ctx.overlay.set_position(host_cx, host_cy);
@@ -519,6 +531,8 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     stop_capture.store(true, Ordering::SeqCst);
     audio_stop.store(true, Ordering::SeqCst);
     audio_task.abort();
+    ctx.set_session_out(None);
+    host_out_task.abort();
     video_task.abort();
     guard_task.abort();
     clip_task.abort();

@@ -53,6 +53,8 @@ pub struct Ctx {
     pub ui_rx: Mutex<mpsc::UnboundedReceiver<UiEvent>>,
     /// Канал отправки ввода удалённому ПК (есть только у клиента).
     pub input_tx: Mutex<Option<mpsc::Sender<Message>>>,
+    /// Отправка сообщений, когда этот компьютер — хост сессии.
+    pub session_out: Mutex<Option<mpsc::Sender<Message>>>,
     /// Хост запущен и принимает подключения.
     pub host_running: AtomicBool,
     /// Требуется остановить приём подключений.
@@ -98,6 +100,7 @@ impl Ctx {
             ui_tx,
             ui_rx: Mutex::new(ui_rx),
             input_tx: Mutex::new(None),
+            session_out: Mutex::new(None),
             host_running: AtomicBool::new(false),
             host_cancel: AtomicBool::new(false),
             host_generation: AtomicU64::new(0),
@@ -154,31 +157,39 @@ impl Ctx {
 
     /// Отправить сообщение ввода удалённому ПК (клиентская сторона).
     pub fn send_input(&self, msg: Message) {
+        if let Some(tx) = self.outbox() {
+            let _ = tx.try_send(msg);
+        }
+    }
+
+    /// Канал отправки текущей сессии: сначала клиентский, потом хостовый.
+    fn outbox(&self) -> Option<mpsc::Sender<Message>> {
         if let Ok(guard) = self.input_tx.lock() {
             if let Some(tx) = guard.as_ref() {
-                let _ = tx.try_send(msg);
+                return Some(tx.clone());
             }
+        }
+        self.session_out.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Назначить канал отправки для стороны хоста (пока идёт сессия).
+    pub fn set_session_out(&self, tx: Option<mpsc::Sender<Message>>) {
+        if let Ok(mut slot) = self.session_out.lock() {
+            *slot = tx;
         }
     }
 
     /// Отправить сообщение с ожиданием места в очереди.
     /// Нужно для файлов: терять куски нельзя. Вызывать только из обычного потока.
     pub fn send_input_blocking(&self, msg: Message) -> bool {
-        let tx = match self.input_tx.lock() {
-            Ok(guard) => guard.clone(),
-            Err(_) => return false,
-        };
-        match tx {
+        match self.outbox() {
             Some(sender) => sender.blocking_send(msg).is_ok(),
             None => false,
         }
     }
 
     pub fn input_connected(&self) -> bool {
-        self.input_tx
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
+        self.outbox().is_some()
     }
 
     pub fn set_session_peer(&self, name: String, via: String) {
@@ -209,5 +220,6 @@ impl Ctx {
         if let Ok(mut g) = self.input_tx.lock() {
             *g = None;
         }
+        self.set_session_out(None);
     }
 }

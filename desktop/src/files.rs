@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Предельный размер принимаемого файла.
 const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024 * 1024;
@@ -272,6 +273,9 @@ pub fn start_send(ctx: Arc<Ctx>, path: String) {
                 return;
             }
             sent += read as u64;
+            // Небольшая пауза: очередь не забивается, мышь и клавиатура
+            // продолжают работать во время передачи (~30 МБ/с).
+            std::thread::sleep(Duration::from_millis(2));
             if sent >= next_report {
                 next_report = sent + (size / 5).max(1);
                 let percent = if size > 0 { sent * 100 / size } else { 100 };

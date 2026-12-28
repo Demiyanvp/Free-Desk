@@ -688,6 +688,8 @@ class MainActivity : Activity(), ScreenView.Listener {
                         if (read <= 0) break
                         val chunk = if (read == buffer.size) buffer else buffer.copyOf(read)
                         if (!Native.sendFileChunk(h, id, chunk)) break
+                        // Не забиваем канал: управление должно оставаться отзывчивым.
+                        Thread.sleep(2)
                     }
                 }
                 Native.sendFileEnd(h, id)
