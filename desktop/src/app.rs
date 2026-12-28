@@ -82,7 +82,7 @@ impl App {
             secondary_down: false,
             last_modifiers: egui::Modifiers::NONE,
             show_viewer: true,
-            warning_collapsed: cfg.warning_ack,
+            warning_collapsed: false,
             cursor_pos: (0, 0),
             cursor_shape: 0,
         };
@@ -233,10 +233,9 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if ui.button("Понятно").clicked() {
                         self.warning_collapsed = true;
-                        if let Ok(mut g) = self.ctx.cfg.lock() {
-                            g.warning_ack = true;
-                        }
-                        self.ctx.save();
+                        self.push_log(
+                            "Предупреждение скрыто до следующего запуска программы".to_string(),
+                        );
                     }
                 });
             });
@@ -711,7 +710,9 @@ impl App {
             [egui::pos2(cx, cy), egui::pos2(cx + 10.0, cy + 16.0)],
             egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 255, 255)),
         );
-        let _ = self.cursor_shape;
+        if response.hovered() {
+            ui.output_mut(|o| o.cursor_icon = cursor_icon(self.cursor_shape));
+        }
 
         if response.clicked() || response.dragged() {
             response.request_focus();
@@ -1157,6 +1158,25 @@ fn local_ip() -> Option<String> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
     socket.local_addr().ok().map(|a| a.ip().to_string())
+}
+
+/// Форма курсора удалённого ПК -> значок курсора в интерфейсе.
+fn cursor_icon(shape: u8) -> egui::CursorIcon {
+    use freodesk_core::protocol::cursor_shape as cs;
+    match shape {
+        cs::IBEAM => egui::CursorIcon::Text,
+        cs::HAND => egui::CursorIcon::PointingHand,
+        cs::SIZE_ALL => egui::CursorIcon::Move,
+        cs::SIZE_NS => egui::CursorIcon::ResizeVertical,
+        cs::SIZE_WE => egui::CursorIcon::ResizeHorizontal,
+        cs::SIZE_NWSE => egui::CursorIcon::ResizeNwSe,
+        cs::SIZE_NESW => egui::CursorIcon::ResizeNeSw,
+        cs::CROSSHAIR => egui::CursorIcon::Crosshair,
+        cs::WAIT => egui::CursorIcon::Wait,
+        cs::HELP => egui::CursorIcon::Help,
+        cs::NO => egui::CursorIcon::NotAllowed,
+        _ => egui::CursorIcon::Default,
+    }
 }
 
 /// Соответствие клавиш egui виртуальным кодам Windows.
