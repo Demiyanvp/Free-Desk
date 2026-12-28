@@ -381,7 +381,7 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             match unicode {
                 Some(c) => {
                     w.u8(1);
-                    w.u32_le(c as u32);
+                    w.u32_le(*c as u32);
                 }
                 None => {
                     w.u8(0);

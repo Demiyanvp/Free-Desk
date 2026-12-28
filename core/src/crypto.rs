@@ -161,10 +161,10 @@ mod tests {
         let key = [5u8; 32];
         let mut c1 = Cipher::new(&key, false);
         let c2 = Cipher::new(&key, true);
-        let ct = c1.encrypt(b"секретное сообщение").unwrap();
-        assert_ne!(ct, b"секретное сообщение".to_vec());
+        let ct = c1.encrypt("секретное сообщение".as_bytes()).unwrap();
+        assert_ne!(ct, "секретное сообщение".as_bytes().to_vec());
         let pt = c2.decrypt(&ct).unwrap();
-        assert_eq!(pt, b"секретное сообщение".to_vec());
+        assert_eq!(pt, "секретное сообщение".as_bytes().to_vec());
     }
 
     #[test]
@@ -172,7 +172,7 @@ mod tests {
         let key = [5u8; 32];
         let mut c1 = Cipher::new(&key, false);
         let c2 = Cipher::new(&key, true);
-        let mut ct = c1.encrypt(b"данные").unwrap();
+        let mut ct = c1.encrypt("данные".as_bytes()).unwrap();
         let last = ct.len() - 1;
         ct[last] ^= 0xff;
         assert!(c2.decrypt(&ct).is_err());
