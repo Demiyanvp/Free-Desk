@@ -58,8 +58,9 @@ class MainActivity : Activity(), ScreenView.Listener {
     private lateinit var soundButton: Button
     private var lastStatus = ""
     private var screenLabel = ""
-    private val audioRunning = AtomicBoolean(false)
+    private val audioRunning = AtomicBoolean(true)
     private var audioThread: Thread? = null
+    @Volatile
     private var soundOn = true
 
     private val ui = Handler(Looper.getMainLooper())
@@ -338,7 +339,6 @@ class MainActivity : Activity(), ScreenView.Listener {
             audioBox.isChecked = soundOn
             if (h != 0L) {
                 Native.setAudio(h, soundOn)
-                if (soundOn) startAudioLoop() else stopAudioLoop()
             }
         }
         bottom.addView(soundButton, LinearLayout.LayoutParams(0, dp(44), 1f))
@@ -391,6 +391,7 @@ class MainActivity : Activity(), ScreenView.Listener {
 
         // Восстанавливаем сохранённые состояния.
         soundOn = audioBox.isChecked
+        startAudioLoop()
         soundButton.text = if (soundOn) "🔊 Звук" else "🔇 Звук"
         applyMode(ScreenView.Mode.TOUCH)
         setWarningHidden(prefs().getBoolean("warning_hidden", false))
@@ -583,18 +584,31 @@ class MainActivity : Activity(), ScreenView.Listener {
     // Звук с компьютера
     // ------------------------------------------------------------------
 
-    /** Забирает куски звука из ядра и проигрывает их через AudioTrack. */
+    /**
+     * Постоянный поток звука: забирает куски из ядра и проигрывает через AudioTrack.
+     * Живёт всё время работы приложения и просто ждёт, когда будет подключение
+     * и включённая галочка «Звук» — так нет гонок при переподключении.
+     */
     private fun startAudioLoop() {
-        if (audioRunning.get()) return
-        audioRunning.set(true)
+        if (audioThread?.isAlive == true) return
         val thread = Thread {
             var track: AudioTrack? = null
             var rate = 0
             var channels = 0
             while (audioRunning.get()) {
                 val h = handle
-                if (h == 0L) {
-                    Thread.sleep(60)
+                if (h == 0L || !soundOn) {
+                    // Звук выключен или нет подключения — освобождаем плеер.
+                    try {
+                        track?.stop()
+                        track?.release()
+                    } catch (t: Throwable) {
+                        // уже освобождён
+                    }
+                    track = null
+                    rate = 0
+                    channels = 0
+                    Thread.sleep(80)
                     continue
                 }
                 val packet = try {
@@ -643,11 +657,6 @@ class MainActivity : Activity(), ScreenView.Listener {
         thread.isDaemon = true
         audioThread = thread
         thread.start()
-    }
-
-    private fun stopAudioLoop() {
-        audioRunning.set(false)
-        audioThread = null
     }
 
     private fun createTrack(sampleRate: Int, channels: Int): AudioTrack? {
@@ -825,7 +834,6 @@ class MainActivity : Activity(), ScreenView.Listener {
         soundButton.text = if (soundOn) "🔊 Звук" else "🔇 Звук"
         applyMode(if (controlBox.isChecked) ScreenView.Mode.TOUCH else ScreenView.Mode.VIEW)
         Native.setAudio(newHandle, soundOn)
-        if (soundOn) startAudioLoop()
         status("Подключение…")
         prefs().edit().putString("last_target", target).apply()
         remember(target)
@@ -844,7 +852,6 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         running.set(false)
         frameThread = null
-        stopAudioLoop()
         connectButton.text = "Подключиться"
         screenLabel = ""
         status(reason)
@@ -929,6 +936,7 @@ class MainActivity : Activity(), ScreenView.Listener {
     }
 
     override fun onDestroy() {
+        audioRunning.set(false)
         disconnect("Приложение закрыто")
         super.onDestroy()
     }

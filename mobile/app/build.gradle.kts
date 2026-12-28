@@ -11,8 +11,8 @@ android {
         applicationId = "ru.freodesk.mobile"
         minSdk = 24
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.2.1"
+        versionCode = 9
+        versionName = "0.2.2"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
