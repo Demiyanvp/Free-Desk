@@ -5,6 +5,8 @@ import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
+import android.Manifest
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
@@ -46,6 +48,21 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class MainActivity : Activity(), ScreenView.Listener {
 
+    companion object {
+        /** Сколько раз подряд пробуем переподключиться автоматически. */
+        private const val RECONNECT_TRIES = 3
+
+        /** Пауза перед следующей попыткой, мс. */
+        private const val RECONNECT_DELAY_MS = 1500L
+
+        /** Живой сеанс: переживает пересоздание окна (поворот, возврат из фона). */
+        @Volatile
+        private var liveHandle = 0L
+
+        @Volatile
+        private var liveTarget = ""
+    }
+
     private lateinit var targetEdit: EditText
     private lateinit var pinEdit: EditText
     private lateinit var serverEdit: EditText
@@ -77,6 +94,8 @@ class MainActivity : Activity(), ScreenView.Listener {
     private val running = AtomicBoolean(false)
     private var frameThread: Thread? = null
     private var handle = 0L
+    /** Сколько попыток переподключения осталось. */
+    private var reconnectLeft = 0
     private var suppressText = false
     private var fullscreen = false
     private val modifierState = HashMap<Int, Boolean>()
@@ -415,6 +434,9 @@ class MainActivity : Activity(), ScreenView.Listener {
 
         setContentView(root)
 
+        // Если окно пересоздали, а сеанс живой — подхватываем его обратно.
+        restoreSession()
+
         // Папка для принятых файлов и опрос сообщений о передаче.
         val dir = receivedDir()
         dir.mkdirs()
@@ -435,6 +457,26 @@ class MainActivity : Activity(), ScreenView.Listener {
         super.onResume()
         // В полноэкранном режиме системные панели прячем заново после возврата в приложение.
         if (fullscreen) setFullscreen(true)
+        // Сеанс мог остаться живым, пока приложение было свёрнуто.
+        restoreSession()
+        // На Android 13+ без разрешения система не покажет уведомление сеанса.
+        askNotifications()
+    }
+
+    private fun askNotifications() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        if (prefs().getBoolean("asked_notifications", false)) return
+        prefs().edit().putBoolean("asked_notifications", true).apply()
+        try {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4713)
+        } catch (t: Throwable) {
+            // отказ не мешает работе
+        }
     }
 
     // ------------------------------------------------------------------
@@ -950,11 +992,20 @@ class MainActivity : Activity(), ScreenView.Listener {
         return Pair(parts[0], port)
     }
 
+    /** Кнопка «Подключиться / Отключиться»: ручное действие пользователя. */
     private fun toggleConnection() {
         if (handle != 0L) {
-            disconnect("Отключено пользователем")
+            disconnect("Отключено пользователем", true)
             return
         }
+        reconnectLeft = RECONNECT_TRIES
+        beginConnect()
+    }
+
+    /** Собственно подключение (используется и при автоматическом переподключении). */
+    private fun beginConnect() {
+        if (isFinishing || isDestroyed) return
+        if (handle != 0L) return
         val target = targetEdit.text.toString().trim()
         if (target.isEmpty()) {
             status("Укажите ID компьютера или IP-адрес")
@@ -1000,11 +1051,20 @@ class MainActivity : Activity(), ScreenView.Listener {
 
         if (newHandle == 0L) {
             val err = Native.lastErrorText()
-            status("Ошибка: " + if (err.isEmpty()) "не удалось начать подключение" else err)
+            val reason = "Ошибка: " + if (err.isEmpty()) "не удалось начать подключение" else err
+            if (reconnectLeft > 0 && targetEdit.text.isNotEmpty()) {
+                scheduleReconnect(reason)
+            } else {
+                status(reason)
+            }
             return
         }
         handle = newHandle
+        liveHandle = newHandle
+        liveTarget = target
+        reconnectLeft = RECONNECT_TRIES
         connectButton.text = "Отключиться"
+        SessionService.start(this, target)
         soundOn = audioBox.isChecked
         soundButton.text = if (soundOn) "🔊 Звук" else "🔇 Звук"
         applyMode(if (controlBox.isChecked) ScreenView.Mode.TOUCH else ScreenView.Mode.VIEW)
@@ -1018,9 +1078,10 @@ class MainActivity : Activity(), ScreenView.Listener {
         startFrameLoop()
     }
 
-    private fun disconnect(reason: String) {
+    private fun disconnect(reason: String, manual: Boolean = false) {
         val h = handle
         handle = 0L
+        liveHandle = 0L
         if (h != 0L) {
             releaseModifiers()
             Native.disconnect(h)
@@ -1029,7 +1090,47 @@ class MainActivity : Activity(), ScreenView.Listener {
         frameThread = null
         connectButton.text = "Подключиться"
         screenLabel = ""
-        status(reason)
+        if (manual) {
+            reconnectLeft = 0
+        }
+        SessionService.stop(this)
+        if (manual || reconnectLeft <= 0 || targetEdit.text.isEmpty()) {
+            status(reason)
+            return
+        }
+        scheduleReconnect(reason)
+    }
+
+    /** Повторить подключение через полторы секунды (до трёх раз подряд). */
+    private fun scheduleReconnect(reason: String) {
+        reconnectLeft -= 1
+        val attempt = RECONNECT_TRIES - reconnectLeft
+        status("$reason · переподключение ($attempt из $RECONNECT_TRIES)…")
+        ui.postDelayed({
+            if (handle == 0L && targetEdit.text.isNotEmpty()) {
+                beginConnect()
+            }
+        }, RECONNECT_DELAY_MS)
+    }
+
+    /** Подхватить сеанс, который остался живым после пересоздания окна. */
+    private fun restoreSession() {
+        val live = liveHandle
+        if (live == 0L || handle != 0L) return
+        if (!Native.isConnected(live)) {
+            liveHandle = 0L
+            return
+        }
+        handle = live
+        reconnectLeft = RECONNECT_TRIES
+        connectButton.text = "Отключиться"
+        if (liveTarget.isNotEmpty() && targetEdit.text.isEmpty()) {
+            targetEdit.setText(liveTarget)
+        }
+        applyMode(if (controlBox.isChecked) ScreenView.Mode.TOUCH else ScreenView.Mode.VIEW)
+        Native.setAudio(live, soundOn)
+        startFrameLoop()
+        status("Сеанс продолжается")
     }
 
     private fun startFrameLoop() {
@@ -1112,7 +1213,7 @@ class MainActivity : Activity(), ScreenView.Listener {
 
     override fun onDestroy() {
         audioRunning.set(false)
-        disconnect("Приложение закрыто")
+        disconnect("Приложение закрыто", true)
         super.onDestroy()
     }
 }
