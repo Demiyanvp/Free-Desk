@@ -155,6 +155,10 @@ pub enum Message {
         pin_proof: [u8; 32],
         has_pin: bool,
         client_name: String,
+        /// ОС клиента (`windows`, `android`, …); пусто — старая версия.
+        client_os: String,
+        /// Версия клиента; пусто — старая версия.
+        client_version: String,
     },
     HostAuthResult {
         accepted: bool,
@@ -428,11 +432,16 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             pin_proof,
             has_pin,
             client_name,
+            client_os,
+            client_version,
         } => {
             w.u8(MSG_CLIENT_AUTH);
             w.bytes(pin_proof);
             w.u8(if *has_pin { 1 } else { 0 });
             w.string(client_name);
+            // Поля добавлены в версии 0.4: старый хост просто не прочитает хвост.
+            w.string(client_os);
+            w.string(client_version);
         }
         Message::HostAuthResult { accepted, reason } => {
             w.u8(MSG_HOST_AUTH_RESULT);
@@ -659,6 +668,9 @@ pub fn decode(body: &[u8]) -> Result<Message, ProtocolError> {
                 pin_proof,
                 has_pin,
                 client_name,
+                // Хвост может отсутствовать (старый клиент) — это не ошибка.
+                client_os: r.string().unwrap_or_default(),
+                client_version: r.string().unwrap_or_default(),
             })
         }
         MSG_HOST_AUTH_RESULT => {
@@ -876,6 +888,8 @@ mod tests {
             pin_proof: [1u8; 32],
             has_pin: true,
             client_name: "Компьютер Иван".to_string(),
+            client_os: "windows".to_string(),
+            client_version: "0.4.0".to_string(),
         });
         roundtrip(&Message::HostAuthResult {
             accepted: false,

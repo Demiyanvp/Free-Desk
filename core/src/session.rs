@@ -43,6 +43,10 @@ pub struct ApprovalRequest {
 pub struct PeerIdentity {
     pub id: u32,
     pub name: String,
+    /// ОС клиента.
+    pub os: String,
+    /// Версия клиента.
+    pub version: String,
 }
 
 /// Место, куда рукопожатие складывает сведения о клиенте.
@@ -60,8 +64,22 @@ pub struct HandshakeResult {
     pub channel: SecureChannel,
     pub peer_id: u32,
     pub peer_name: String,
+    /// ОС, которую сообщил клиент (пусто — старая версия).
+    pub peer_os: String,
+    /// Версия клиента (пусто — старая версия).
+    pub peer_version: String,
     pub session_id: u64,
     pub screen_size: Option<(u32, u32)>,
+}
+
+/// Имя ОС этого устройства для рукопожатия.
+pub fn client_os() -> String {
+    let os = std::env::consts::OS;
+    if os.is_empty() {
+        "unknown".to_string()
+    } else {
+        os.to_string()
+    }
 }
 
 async fn with_timeout<T>(
@@ -89,6 +107,7 @@ pub async fn host_handshake(
     host_name: String,
     skip_approval: bool,
     trusted_ids: Vec<u32>,
+    blocked_ids: Vec<u32>,
     seen: Option<SeenPeer>,
     approvals: mpsc::Sender<ApprovalRequest>,
 ) -> Result<HandshakeResult, SessionError> {
@@ -121,12 +140,14 @@ pub async fn host_handshake(
     .await?;
 
     let auth = with_timeout(ch.recv()).await?;
-    let (pin_proof, client_name) = match auth {
+    let (pin_proof, client_name, client_os, client_version) = match auth {
         Message::ClientAuth {
             pin_proof,
             client_name,
+            client_os,
+            client_version,
             ..
-        } => (pin_proof, client_name),
+        } => (pin_proof, client_name, client_os, client_version),
         other => {
             return Err(SessionError::Unexpected(format!(
                 "ожидался ClientAuth, получено {other:?}"
@@ -139,6 +160,8 @@ pub async fn host_handshake(
             *g = Some(PeerIdentity {
                 id: client_id,
                 name: client_name.clone(),
+                os: client_os.clone(),
+                version: client_version.clone(),
             });
         }
     }
@@ -146,7 +169,15 @@ pub async fn host_handshake(
 
     let mut accepted = true;
     let mut reason: u8 = 0;
-    match auth_mode {
+    // Заблокированное устройство не подключается даже с верным PIN:
+    // проверка идёт до сверки PIN-кода и до запроса подтверждения.
+    if blocked_ids.contains(&client_id) {
+        accepted = false;
+        reason = 3; // устройство заблокировано
+    }
+    match (accepted, auth_mode) {
+        (false, _) => {}
+        (true, auth_mode) => match auth_mode {
         AuthMode::Pin => {
             let expected = match &pin {
                 Some(p) => crypto::pin_proof(p, client_nonce, host_nonce),
@@ -179,6 +210,7 @@ pub async fn host_handshake(
                 }
             }
         }
+        },
     }
 
     ch.send(&Message::HostAuthResult { accepted, reason })
@@ -202,6 +234,8 @@ pub async fn host_handshake(
         channel: ch,
         peer_id: client_id,
         peer_name: client_name,
+        peer_os: client_os,
+        peer_version: client_version,
         session_id,
         screen_size: Some(screen_size),
     })
@@ -249,6 +283,8 @@ pub async fn client_handshake(
         pin_proof: proof,
         has_pin: pin.is_some(),
         client_name: client_name.clone(),
+        client_os: client_os(),
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
     })
     .await?;
 
@@ -292,6 +328,9 @@ pub async fn client_handshake(
     Ok(HandshakeResult {
         channel: ch,
         peer_id: host_id,
+        // Хост тоже сообщает, на чём он работает: пригодится обратному подключению.
+        peer_os: client_os(),
+        peer_version: env!("CARGO_PKG_VERSION").to_string(),
         peer_name: host_name,
         session_id,
         screen_size: Some((w, h)),

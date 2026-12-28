@@ -11,6 +11,7 @@ mod audio;
 mod capture;
 mod client;
 mod config;
+mod devices;
 mod ctx;
 mod files;
 mod history;
@@ -69,6 +70,8 @@ fn main() -> eframe::Result<()> {
             cfg.audit_retention_days,
         );
     }
+    // Реестр устройств и политика условного доступа.
+    devices::load();
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)

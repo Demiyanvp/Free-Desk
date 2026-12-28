@@ -2,6 +2,8 @@
 
 use crate::audit;
 use crate::client::{self, Target};
+use crate::devices;
+use freodesk_core::devices::{MismatchAction, TrustState};
 use crate::config::{self, Config};
 use crate::ctx::{ApprovalRequestUi, Ctx, FrameData, UiEvent};
 use crate::files;
@@ -67,6 +69,9 @@ pub struct App {
     printers: Vec<String>,
     /// Список принтеров уже прочитан в этой сессии.
     printers_loaded: bool,
+    /// Черновик политики условного доступа (сохраняется по кнопке).
+    policy: freodesk_core::devices::AccessPolicy,
+
 }
 
 /// Документ, ожидающий печати на локальном принтере.
@@ -127,6 +132,8 @@ impl App {
             prints: Vec::new(),
             printers: Vec::new(),
             printers_loaded: false,
+            policy: devices::policy(),
+
         };
         // Перехват горячих клавиш: клавиши уходят на удалённый ПК скан-кодами.
         {
@@ -1413,6 +1420,201 @@ impl App {
                     printing::spool_dir().display(),
                     printing::PRINTER_NAME
                 ))
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Устройства и условный доступ").strong());
+            let registry = devices::snapshot();
+            if registry.devices.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "Пока никто не подключался: список появится после первого подключения.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            } else {
+                let mut changed = false;
+                for device in registry.devices.iter().take(12) {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{} — ID {}, {}, {}",
+                            device.label(),
+                            id::format_id(device.id),
+                            device.state.title(),
+                            if device.last_ip.is_empty() {
+                                "адрес неизвестен".to_string()
+                            } else {
+                                device.last_ip.clone()
+                            }
+                        ));
+                        let mut state = device.state;
+                        egui::ComboBox::from_id_source(format!("dev_state_{}", device.id))
+                            .selected_text(state.title())
+                            .show_ui(ui, |ui| {
+                                for option in
+                                    [TrustState::Unknown, TrustState::Trusted, TrustState::Blocked]
+                                {
+                                    ui.selectable_value(&mut state, option, option.title());
+                                }
+                            });
+                        if state != device.state {
+                            devices::set_trust(device.id, state);
+                            audit::record(
+                                freodesk_core::audit::AuditRecord::new(
+                                    if state == TrustState::Blocked {
+                                        freodesk_core::audit::AuditEvent::DeviceRevoke
+                                    } else {
+                                        freodesk_core::audit::AuditEvent::DeviceTrust
+                                    },
+                                    audit::session(),
+                                    "владелец ПК",
+                                )
+                                .with_device(id::format_id(device.id))
+                                .with_detail("state", state.title()),
+                            );
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("теги:").small());
+                        let mut tags = device.tags.join(", ");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut tags).desired_width(180.0))
+                            .changed()
+                        {
+                            let list: Vec<String> = tags
+                                .split(',')
+                                .map(|item| item.trim().to_string())
+                                .filter(|item| !item.is_empty())
+                                .collect();
+                            devices::set_meta(device.id, list, device.group.clone());
+                        }
+                        ui.label(egui::RichText::new("группа:").small());
+                        let mut group = device.group.clone();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut group).desired_width(120.0))
+                            .changed()
+                        {
+                            devices::set_meta(device.id, device.tags.clone(), group);
+                        }
+                    });
+                }
+                if changed {
+                    self.push_log("Состояние устройства изменено".to_string());
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Политика доступа").strong());
+            let mut policy = self.policy.clone();
+            let mut dirty = false;
+            if ui
+                .checkbox(&mut policy.enabled, "Проверять условия доступа")
+                .changed()
+            {
+                dirty = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("ОС:").small());
+                let mut allow_os = policy.allow_os.join(", ");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut allow_os)
+                            .hint_text("windows, android")
+                            .desired_width(200.0),
+                    )
+                    .changed()
+                {
+                    policy.allow_os = allow_os
+                        .split(',')
+                        .map(|item| item.trim().to_lowercase())
+                        .filter(|item| !item.is_empty())
+                        .collect();
+                    dirty = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Минимальная версия клиента:").small());
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut policy.min_version)
+                            .hint_text("0.4.0")
+                            .desired_width(90.0),
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Адреса:").small());
+                let mut allow_ips = policy.allow_ips.join(", ");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut allow_ips)
+                            .hint_text("192.168., 10.0.0.")
+                            .desired_width(200.0),
+                    )
+                    .changed()
+                {
+                    policy.allow_ips = allow_ips
+                        .split(',')
+                        .map(|item| item.trim().to_string())
+                        .filter(|item| !item.is_empty())
+                        .collect();
+                    dirty = true;
+                }
+            });
+            let mut hours_on = policy.hours.is_some();
+            if ui.checkbox(&mut hours_on, "Только в заданные часы").changed() {
+                policy.hours = if hours_on { Some((9, 18)) } else { None };
+                dirty = true;
+            }
+            if let Some((from, to)) = policy.hours {
+                let mut range = (from, to);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut range.0, 0..=23).text("с"));
+                    ui.add(egui::Slider::new(&mut range.1, 0..=24).text("до"));
+                });
+                if range != (from, to) {
+                    policy.hours = Some(range);
+                    dirty = true;
+                }
+            }
+            if ui
+                .checkbox(&mut policy.require_sso, "Требовать вход через SSO")
+                .changed()
+            {
+                dirty = true;
+            }
+            let mut action = policy.on_mismatch;
+            egui::ComboBox::from_id_source("policy_action")
+                .selected_text(action.title())
+                .show_ui(ui, |ui| {
+                    for option in [MismatchAction::Deny, MismatchAction::ViewOnly] {
+                        ui.selectable_value(&mut action, option, option.title());
+                    }
+                });
+            if action != policy.on_mismatch {
+                policy.on_mismatch = action;
+                dirty = true;
+            }
+            if dirty {
+                self.policy = policy.clone();
+                devices::set_policy(policy);
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Условия проверяются при подключении: ОС, версия клиента, адрес и время \
+                     суток. При несоответствии устройство либо не подключается, либо получает \
+                     только просмотр — оба случая пишутся в журнал. Заблокированное в списке \
+                     устройство не подключается даже с верным PIN.",
+                )
                 .small()
                 .weak(),
             );

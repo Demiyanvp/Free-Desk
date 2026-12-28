@@ -6,6 +6,7 @@ use crate::audit;
 use crate::audio;
 use crate::capture::{self, Capture};
 use crate::ctx::{ApprovalRequestUi, Ctx, UiEvent};
+use crate::devices;
 use crate::files;
 use crate::history;
 use crate::input;
@@ -22,6 +23,51 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
+
+/// Текущий час по местному времени (0–23) — для условного доступа по времени.
+fn local_hour() -> u8 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Смещение берём из переменной TZ-среды Windows через локальное время системы.
+    let offset_min = local_offset_minutes();
+    let local = (secs as i64 + offset_min * 60).rem_euclid(86_400);
+    ((local / 3600) % 24) as u8
+}
+
+/// Смещение местного времени относительно UTC в минутах.
+fn local_offset_minutes() -> i64 {
+    #[cfg(windows)]
+    {
+        // GetTimeZoneInformation через PowerShell слишком дорого на каждое подключение,
+        // поэтому читаем смещение один раз и держим в статике.
+        static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *OFFSET.get_or_init(|| {
+            let output = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-Date).Offset.TotalMinutes",
+                ])
+                .output();
+            match output {
+                Ok(out) => String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse::<f64>()
+                    .map(|v| v as i64)
+                    .unwrap_or(0),
+                Err(_) => 0,
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -325,6 +371,8 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         None
     };
     let trusted_ids: Vec<u32> = cfg.trusted.iter().map(|d| d.id).collect();
+    // Заблокированные устройства отсекаются ещё до проверки PIN-кода.
+    let blocked_ids = devices::blocked_ids();
     let seen = session::seen_slot();
     let result = session::host_handshake(
         transport,
@@ -335,6 +383,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         host_name(),
         false,
         trusted_ids,
+        blocked_ids,
         Some(seen.clone()),
         appr_tx,
     )
@@ -353,6 +402,8 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
                 .unwrap_or(session::PeerIdentity {
                     id: 0,
                     name: String::new(),
+                    os: String::new(),
+                    version: String::new(),
                 });
             audit::record(
                 freodesk_core::audit::AuditRecord::new(AuditEvent::AuthFail, 0, who.name.clone())
@@ -374,6 +425,64 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
             return;
         }
     };
+
+    // Реестр устройств и условный доступ: ОС, версия, адрес, время суток.
+    let peer_ip = peer
+        .rsplit_once(':')
+        .map(|(host, _)| host.to_string())
+        .unwrap_or_else(|| peer.clone());
+    let peer_ip = peer_ip.trim_matches(['[', ']']).to_string();
+    let info = freodesk_core::devices::DeviceInfo {
+        id: hs.peer_id,
+        name: hs.peer_name.clone(),
+        os: hs.peer_os.clone(),
+        version: hs.peer_version.clone(),
+        ip: peer_ip,
+        hour: local_hour(),
+    };
+    let access = devices::remember(&info);
+    let mut conditional_profile: Option<PermissionProfile> = None;
+    match access {
+        freodesk_core::devices::AccessDecision::Allow => {}
+        freodesk_core::devices::AccessDecision::Deny(reason) => {
+            audit::record(
+                freodesk_core::audit::AuditRecord::new(
+                    AuditEvent::AuthFail,
+                    audit::session(),
+                    hs.peer_name.clone(),
+                )
+                .with_device(freodesk_core::id::format_id(hs.peer_id))
+                .with_result("denied")
+                .with_detail("reason", reason.clone()),
+            );
+            let mut channel = hs.channel;
+            let _ = channel.send(&Message::Disconnect { reason: 2 }).await;
+            ctx.error(format!("Подключение отклонено политикой доступа: {reason}"));
+            ctx.log(format!(
+                "«{}» не прошло условный доступ: {reason}",
+                hs.peer_name
+            ));
+            return;
+        }
+        freodesk_core::devices::AccessDecision::Downgrade(profile, reason) => {
+            ctx.log(format!(
+                "Условный доступ: {reason} — права понижены до «{}»",
+                profile.label()
+            ));
+            audit::record(
+                freodesk_core::audit::AuditRecord::new(
+                    AuditEvent::PermissionChange,
+                    audit::session(),
+                    hs.peer_name.clone(),
+                )
+                .with_device(freodesk_core::id::format_id(hs.peer_id))
+                .with_result("downgraded")
+                .with_detail("reason", reason)
+                .with_detail("profile", profile.label()),
+            );
+            conditional_profile = Some(profile);
+        }
+    }
 
     ctx.session_kill.store(false, Ordering::SeqCst);
     ctx.session_active.store(true, Ordering::SeqCst);
@@ -432,7 +541,10 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
 
     // Профиль прав назначает владелец ПК; клиент узнаёт его первым сообщением
     // и показывает, что ему разрешено, а агент проверяет каждое действие сам.
-    let profile: PermissionProfile = ctx.grant();
+    let mut profile: PermissionProfile = ctx.grant();
+    if let Some(limited) = conditional_profile {
+        profile.restrict(limited.permissions);
+    }
     {
         let _ = writer
             .lock()

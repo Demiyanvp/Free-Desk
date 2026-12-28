@@ -4,6 +4,7 @@
 //! - [`protocol`] — бинарный протокол сообщений (см. `docs/PROTOCOL.md`);
 //! - [`permissions`] — профили прав (`PermissionProfile`);
 //! - [`audit`] — журнал событий JSONL;
+//! - [`devices`] — реестр устройств и условный доступ;
 //! - [`crypto`] — шифрование сессии X25519 + ChaCha20-Poly1305;
 //! - [`id`] — генерация 9-значного ID компьютера;
 //! - [`net`] — транспорты TCP/UDP и шифрованный канал;
@@ -16,6 +17,7 @@
 pub mod audit;
 pub mod client;
 pub mod crypto;
+pub mod devices;
 pub mod discovery;
 pub mod id;
 pub mod net;
