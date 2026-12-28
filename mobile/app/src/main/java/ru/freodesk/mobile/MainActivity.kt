@@ -14,13 +14,16 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.graphics.Color
 import android.os.Build
+import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.Editable
+import android.text.TextUtils
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.KeyEvent
@@ -104,6 +107,7 @@ class MainActivity : Activity(), ScreenView.Listener {
     private var screenLabel = ""
     private val audioRunning = AtomicBoolean(true)
     private val PICK_FILE = 4711
+    private val PICK_TREE = 4712
     private val fileEventsRunning = AtomicBoolean(true)
     private var audioThread: Thread? = null
     @Volatile
@@ -243,6 +247,30 @@ class MainActivity : Activity(), ScreenView.Listener {
         receivedButton.setOnClickListener { showReceivedFiles() }
         filesRow.addView(receivedButton, LinearLayout.LayoutParams(0, dp(40), 1f))
         connectPanel.addView(filesRow)
+
+        // Второй ряд: обзор папок телефона (как в файловом менеджере) и выбор папки.
+        val filesRow2 = LinearLayout(this)
+        filesRow2.orientation = LinearLayout.HORIZONTAL
+        val browseButton = Button(this)
+        browseButton.text = "📂 Обзор папок"
+        browseButton.textSize = 11f
+        browseButton.isAllCaps = false
+        browseButton.setOnClickListener { browseFolders() }
+        filesRow2.addView(browseButton, LinearLayout.LayoutParams(0, dp(40), 1f))
+        val folderButton = Button(this)
+        folderButton.text = "🗂 Выбрать папку"
+        folderButton.textSize = 11f
+        folderButton.isAllCaps = false
+        folderButton.setOnClickListener { chooseFolder() }
+        filesRow2.addView(folderButton, LinearLayout.LayoutParams(0, dp(40), 1f))
+        connectPanel.addView(filesRow2)
+        val filesHint = TextView(this)
+        filesHint.text =
+            "«Обзор папок» — ходить по папкам телефона и отправлять файлы. " +
+                "Файлы с компьютера приходят в «Принятые»."
+        filesHint.textSize = 10f
+        filesHint.setTextColor(0xFF7F8A99.toInt())
+        connectPanel.addView(filesHint)
 
         val accessHint = TextView(this)
         accessHint.text =
@@ -420,45 +448,30 @@ class MainActivity : Activity(), ScreenView.Listener {
         // Нижняя панель: у всех кнопок одинаковая ширина, поэтому ничего не «сползает».
         val bottom = LinearLayout(this)
         bottom.orientation = LinearLayout.HORIZONTAL
-        modeButton = Button(this)
-        modeButton.text = ScreenView.Mode.TOUCH.title
-        modeButton.textSize = 11f
-        modeButton.isAllCaps = false
+        modeButton = panelButton(ScreenView.Mode.TOUCH.title)
         modeButton.setOnClickListener {
             val modes = ScreenView.Mode.values()
             val next = modes[(screenView.mode.ordinal + 1) % modes.size]
             applyMode(next)
         }
-        bottom.addView(modeButton, LinearLayout.LayoutParams(0, dp(44), 1f))
+        bottom.addView(modeButton, LinearLayout.LayoutParams(0, dp(46), 1f))
 
-        val keyboardButton = Button(this)
-        keyboardButton.text = "Клавиши"
-        keyboardButton.textSize = 11f
-        keyboardButton.isAllCaps = false
+        val keyboardButton = panelButton("⌨ Ввод")
         keyboardButton.setOnClickListener { showKeyboard() }
-        bottom.addView(keyboardButton, LinearLayout.LayoutParams(0, dp(44), 1f))
+        bottom.addView(keyboardButton, LinearLayout.LayoutParams(0, dp(46), 1f))
 
-        val clipboardButton = Button(this)
-        clipboardButton.text = "Буфер"
-        clipboardButton.textSize = 11f
-        clipboardButton.isAllCaps = false
+        val clipboardButton = panelButton("📋 Буфер")
         clipboardButton.setOnClickListener { sendClipboard() }
-        bottom.addView(clipboardButton, LinearLayout.LayoutParams(0, dp(44), 1f))
+        bottom.addView(clipboardButton, LinearLayout.LayoutParams(0, dp(46), 1f))
 
-        val keysToggle = Button(this)
-        keysToggle.text = "⌨ Панель"
-        keysToggle.textSize = 11f
-        keysToggle.isAllCaps = false
+        val keysToggle = panelButton("Клавиши ⌨")
         keysToggle.setOnClickListener {
             keysScroll.visibility =
                 if (keysScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
-        bottom.addView(keysToggle, LinearLayout.LayoutParams(0, dp(44), 1f))
+        bottom.addView(keysToggle, LinearLayout.LayoutParams(0, dp(46), 1f))
 
-        soundButton = Button(this)
-        soundButton.text = "🔊 Звук"
-        soundButton.textSize = 11f
-        soundButton.isAllCaps = false
+        soundButton = panelButton("🔊 Звук")
         soundButton.setOnClickListener {
             val h = handle
             soundOn = !soundOn
@@ -647,11 +660,36 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
     }
 
+    /** Кнопка нижней панели: одна строка, мелкий шрифт, без обрезки подписи. */
+    private fun panelButton(label: String): Button {
+        val button = Button(this)
+        button.text = label
+        button.textSize = 10f
+        button.isAllCaps = false
+        button.setTextColor(Color.WHITE)
+        button.maxLines = 1
+        button.isSingleLine = true
+        button.ellipsize = TextUtils.TruncateAt.END
+        button.includeFontPadding = false
+        button.minHeight = 0
+        button.minimumHeight = 0
+        button.minWidth = 0
+        button.minimumWidth = 0
+        button.setPadding(dp(2), 0, dp(2), 0)
+        return button
+    }
+
     private fun addKeyButton(parent: LinearLayout, label: String, vk: Int, sticky: Boolean) {
         val button = Button(this)
         button.text = label
-        button.textSize = 12f
+        button.textSize = 11f
         button.isAllCaps = false
+        button.maxLines = 1
+        button.isSingleLine = true
+        button.includeFontPadding = false
+        button.minWidth = 0
+        button.minimumWidth = 0
+        button.setPadding(dp(8), 0, dp(8), 0)
         button.setTextColor(Color.WHITE)
         button.setBackgroundColor(0xFF333A44.toInt())
         button.setPadding(dp(8), 0, dp(8), 0)
@@ -860,6 +898,26 @@ class MainActivity : Activity(), ScreenView.Listener {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PICK_TREE) {
+            if (resultCode != RESULT_OK) return
+            val tree = data?.data ?: return
+            try {
+                contentResolver.takePersistableUriPermission(
+                    tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (ignored: Throwable) {
+            }
+            prefs().edit().putString("browse_uri", tree.toString()).apply()
+            val rootId = try {
+                DocumentsContract.getTreeDocumentId(tree)
+            } catch (t: Throwable) {
+                status("Не удалось открыть папку")
+                return
+            }
+            showFolder(rootId, "Папки телефона")
+            return
+        }
         if (requestCode != PICK_FILE || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         val h = handle
@@ -871,11 +929,14 @@ class MainActivity : Activity(), ScreenView.Listener {
             status("Профиль прав не разрешает передачу файлов")
             return
         }
+        val uriCopy = uri
         Thread {
+            var id = 0
+            var sent = false
             try {
                 var name = "файл"
                 var size = 0L
-                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                contentResolver.query(uriCopy, null, null, null, null)?.use { cursor ->
                     if (cursor.moveToFirst()) {
                         val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                         val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
@@ -883,26 +944,245 @@ class MainActivity : Activity(), ScreenView.Listener {
                         if (sizeIndex >= 0) size = cursor.getLong(sizeIndex)
                     }
                 }
-                val id = Native.sendFileStart(h, name.toByteArray(Charsets.UTF_8), size)
+                id = Native.sendFileStart(h, name.toByteArray(Charsets.UTF_8), size)
                 if (id == 0) {
                     ui.post { status("Не удалось начать отправку файла") }
                     return@Thread
                 }
-                contentResolver.openInputStream(uri)?.use { input ->
-                    val buffer = ByteArray(32 * 1024)
+                ui.post {
+                    status(
+                        if (size > 0) {
+                            "Отправка «$name» (" + formatSize(size) + ")…"
+                        } else {
+                            "Отправка «$name»…"
+                        }
+                    )
+                }
+                // Куски по 16 КБ с паузой: канал не забивается, управление
+                // и просмотр экрана остаются отзывчивыми, память не растёт.
+                var total = 0L
+                var lastReport = 0L
+                contentResolver.openInputStream(uriCopy)?.use { input ->
+                    val buffer = ByteArray(16 * 1024)
                     while (true) {
+                        if (!Native.isConnected(h)) break
                         val read = input.read(buffer)
                         if (read <= 0) break
                         val chunk = if (read == buffer.size) buffer else buffer.copyOf(read)
                         if (!Native.sendFileChunk(h, id, chunk)) break
-                        // Не забиваем канал: управление должно оставаться отзывчивым.
-                        Thread.sleep(2)
+                        total += read
+                        if (total - lastReport >= 2 * 1024 * 1024) {
+                            lastReport = total
+                            val done = if (size > 0) {
+                                " (" + (total * 100 / size) + "%)"
+                            } else {
+                                ""
+                            }
+                            ui.post { status("Отправка «$name»: " + formatSize(total) + done) }
+                        }
+                        Thread.sleep(3)
                     }
                 }
-                Native.sendFileEnd(h, id)
-                ui.post { status("Файл отправлен: $name") }
+                sent = total > 0
+                if (sent) {
+                    Native.sendFileEnd(h, id)
+                    ui.post { status("Файл отправлен: $name (" + formatSize(total) + ")") }
+                } else {
+                    Native.sendFileCancel(h, id)
+                    ui.post { status("Отправка прервана: $name") }
+                }
             } catch (t: Throwable) {
-                ui.post { status("Ошибка отправки файла: ${t.message}") }
+                if (id != 0) {
+                    try {
+                        Native.sendFileCancel(h, id)
+                    } catch (ignored: Throwable) {
+                    }
+                }
+                ui.post { status("Ошибка отправки файла: " + (t.message ?: t.javaClass.simpleName)) }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    // ------------------------------------------------------------------
+    // Обзор папок телефона (как в файловом менеджере)
+    // ------------------------------------------------------------------
+
+    /** Элемент папки: идентификатор документа, имя, признак папки и размер. */
+    private class Node(
+        val docId: String,
+        val name: String,
+        val isDir: Boolean,
+        val size: Long
+    )
+
+    /** Корневая папка, выбранная системным диалогом (без сторонних библиотек). */
+    private fun treeUri(): Uri? {
+        val saved = prefs().getString("browse_uri", "") ?: ""
+        if (saved.isEmpty()) return null
+        return try {
+            Uri.parse(saved)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** Открыть встроенный обзор папок с последнего места. */
+    private fun browseFolders() {
+        val tree = treeUri()
+        if (tree == null) {
+            chooseFolder()
+            return
+        }
+        val rootId = try {
+            DocumentsContract.getTreeDocumentId(tree)
+        } catch (t: Throwable) {
+            chooseFolder()
+            return
+        }
+        showFolder(rootId, "Папки телефона")
+    }
+
+    /** Выбрать корневую папку для обзора (системный диалог выбора папки). */
+    private fun chooseFolder() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        )
+        try {
+            startActivityForResult(intent, PICK_TREE)
+        } catch (t: Throwable) {
+            status("Система не даёт выбрать папку — воспользуйтесь «Отправить файл»")
+        }
+    }
+
+    /** Содержимое папки: сначала подпапки, затем файлы. */
+    private fun childrenOf(parentDocId: String): List<Node> {
+        val tree = treeUri() ?: return emptyList()
+        val list = ArrayList<Node>()
+        val childrenUri =
+            DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId)
+        try {
+            contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(0) ?: continue
+                    val name = cursor.getString(1) ?: "без имени"
+                    val mime = cursor.getString(2) ?: ""
+                    val size = if (cursor.isNull(3)) 0L else cursor.getLong(3)
+                    list.add(
+                        Node(
+                            docId,
+                            name,
+                            mime == DocumentsContract.Document.MIME_TYPE_DIR,
+                            size
+                        )
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            status("Не удалось прочитать папку: " + (t.message ?: "нет доступа"))
+        }
+        return list
+    }
+
+    /** Показать папку списком: тап по папке — вход, тап по файлу — отправка. */
+    private fun showFolder(docId: String, title: String) {
+        val children = childrenOf(docId)
+        if (children.isEmpty()) {
+            status("В этой папке пусто")
+            return
+        }
+        val folders = children.filter { it.isDir }.sortedBy { it.name.lowercase() }
+        val files = children.filter { !it.isDir }.sortedBy { it.name.lowercase() }
+        val items = folders + files
+        val titles = items.map { node ->
+            if (node.isDir) {
+                "📁 " + node.name
+            } else {
+                "📄 " + node.name + "  ·  " + formatSize(node.size)
+            }
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(titles) { _, which ->
+                val node = items[which]
+                if (node.isDir) {
+                    showFolder(node.docId, node.name)
+                } else {
+                    sendDocument(node)
+                }
+            }
+            .setNeutralButton("Другая папка") { _, _ -> chooseFolder() }
+            .setPositiveButton("Закрыть", null)
+            .show()
+    }
+
+    /** Отправить файл, выбранный в обзорe папок. */
+    private fun sendDocument(node: Node) {
+        val h = handle
+        if (h == 0L) {
+            status("Сначала подключитесь к компьютеру")
+            return
+        }
+        if (!allows(P_FILES)) {
+            status("Профиль прав не разрешает передачу файлов")
+            return
+        }
+        val tree = treeUri() ?: return
+        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, node.docId)
+        val name = node.name
+        val size = node.size
+        Thread {
+            var id = 0
+            try {
+                id = Native.sendFileStart(h, name.toByteArray(Charsets.UTF_8), size)
+                if (id == 0) {
+                    ui.post { status("Не удалось начать отправку файла") }
+                    return@Thread
+                }
+                var total = 0L
+                var lastReport = 0L
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        if (!Native.isConnected(h)) break
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        val chunk = if (read == buffer.size) buffer else buffer.copyOf(read)
+                        if (!Native.sendFileChunk(h, id, chunk)) break
+                        total += read
+                        if (total - lastReport >= 2 * 1024 * 1024) {
+                            lastReport = total
+                            ui.post { status("Отправка «$name»: " + formatSize(total)) }
+                        }
+                        Thread.sleep(3)
+                    }
+                }
+                if (total > 0) {
+                    Native.sendFileEnd(h, id)
+                    ui.post { status("Файл отправлен: $name (" + formatSize(total) + ")") }
+                } else {
+                    Native.sendFileCancel(h, id)
+                    ui.post { status("Отправка прервана: $name") }
+                }
+            } catch (t: Throwable) {
+                if (id != 0) {
+                    try {
+                        Native.sendFileCancel(h, id)
+                    } catch (ignored: Throwable) {
+                    }
+                }
+                ui.post { status("Ошибка отправки: " + (t.message ?: t.javaClass.simpleName)) }
             }
         }.apply { isDaemon = true }.start()
     }
@@ -918,6 +1198,7 @@ class MainActivity : Activity(), ScreenView.Listener {
         val titles = files.map { "${it.name} — ${formatSize(it.length())}" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("Принятые файлы")
+            .setMessage("Нажмите файл, чтобы сохранить его в «Загрузки/Free-Desk».")
             .setItems(titles) { _, which ->
                 saveToDownloads(files[which])
             }

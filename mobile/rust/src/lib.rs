@@ -630,6 +630,11 @@ pub extern "system" fn Java_ru_freodesk_mobile_Native_sendFileStart(
 }
 
 /// Отправить кусок файла. Возвращает true, если кусок ушёл.
+///
+/// Ждать места в очереди долго нельзя: JNI-вызов держит поток приложения,
+/// а на телефоне это заканчивалось подвисаниями интерфейса. Поэтому ждём
+/// максимум [`CHUNK_WAIT`], а при переполнении канала отдаём `false` —
+/// Java-сторона прекращает передачу и отменяет её.
 #[no_mangle]
 pub extern "system" fn Java_ru_freodesk_mobile_Native_sendFileChunk(
     mut env: JNIEnv,
@@ -638,22 +643,43 @@ pub extern "system" fn Java_ru_freodesk_mobile_Native_sendFileChunk(
     id: jint,
     data: JByteArray,
 ) -> jboolean {
-    let session = match session_of(handle as i64) {
-        Some(s) => s,
-        None => return 0,
-    };
-    let bytes = match env.convert_byte_array(&data) {
-        Ok(value) => value,
-        Err(_) => return 0,
-    };
-    // blocking_send притормаживает поток чтения файла, если сеть не успевает:
-    // куски не теряются, файл не портится.
-    match session
-        .input
-        .blocking_send(Message::FileChunk { id: id as u32, data: bytes })
-    {
-        Ok(()) => 1,
-        Err(_) => 0,
+    // Паника внутри JNI убивает всё приложение: превращаем её в «не отправлено».
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let session = match session_of(handle as i64) {
+            Some(s) => s,
+            None => return false,
+        };
+        let bytes = match env.convert_byte_array(&data) {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        push_chunk(&session.input, Message::FileChunk { id: id as u32, data: bytes })
+    }));
+    match result {
+        Ok(true) => 1,
+        _ => 0,
+    }
+}
+
+/// Сколько ждать места в очереди отправки, прежде чем сдаться.
+const CHUNK_WAIT: std::time::Duration = std::time::Duration::from_millis(3000);
+
+/// Положить сообщение в очередь с ограниченным ожиданием.
+fn push_chunk(tx: &mpsc::Sender<Message>, msg: Message) -> bool {
+    let deadline = std::time::Instant::now() + CHUNK_WAIT;
+    let mut msg = msg;
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(back)) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                msg = back;
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
     }
 }
 
