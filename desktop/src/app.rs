@@ -454,6 +454,9 @@ impl App {
                 if busy && ui.button("Отключиться").clicked() {
                     self.ctx.request_disconnect();
                 }
+                if !busy && ui.button("Проверить адрес").clicked() {
+                    self.check_target();
+                }
                 if !self.status.is_empty() {
                     ui.label(egui::RichText::new(self.status.clone()).color(egui::Color32::from_rgb(120, 200, 255)));
                 }
@@ -507,6 +510,32 @@ impl App {
         self.ctx.save();
         self.push_log("Начинаю подключение…");
         client::connect(&self.rt, self.ctx.clone(), target, pin);
+    }
+
+    /// Проверить, отвечает ли компьютер по указанному адресу (без входа в сеанс).
+    fn check_target(&mut self) {
+        let text = self.connect_target.trim().to_string();
+        if text.is_empty() {
+            self.error = Some("Укажите IP-адрес компьютера".to_string());
+            return;
+        }
+        if id::parse_id(&text).is_some() {
+            self.error = Some(
+                "Проверка работает для IP-адреса. Подключение по ID идёт через сервер \
+                 сигналинга — проверьте, что он запущен и доступен."
+                    .to_string(),
+            );
+            return;
+        }
+        let port = self.ctx.snapshot().lan_port;
+        let ctx = self.ctx.clone();
+        self.push_log(format!("Проверяю доступность {text}…"));
+        self.status = "Проверка…".to_string();
+        self.rt.spawn(async move {
+            let verdict = freodesk_core::client::check_port(&text, port).await;
+            ctx.status("");
+            ctx.log(verdict);
+        });
     }
 
     // ------------------------------------------------------------------
@@ -961,15 +990,27 @@ impl App {
             let mut open = true;
             egui::Window::new("Сообщение")
                 .collapsible(false)
-                .resizable(false)
+                .resizable(true)
+                .default_width(460.0)
+                .max_width(560.0)
                 .open(&mut open)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(egui_ctx, |ui| {
-                    ui.label(egui::RichText::new(err.clone()).color(egui::Color32::from_rgb(255, 180, 160)));
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(err.clone())
+                                .color(egui::Color32::from_rgb(255, 180, 160)),
+                        );
+                    });
                     ui.add_space(8.0);
-                    if ui.button("Закрыть").clicked() {
-                        self.error = None;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Закрыть").clicked() {
+                            self.error = None;
+                        }
+                        if ui.button("Скопировать текст").clicked() {
+                            ui.output_mut(|o| o.copied_text = err.clone());
+                        }
+                    });
                 });
             if !open {
                 self.error = None;
