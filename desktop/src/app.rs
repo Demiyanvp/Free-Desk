@@ -7,6 +7,7 @@ use crate::ctx::{ApprovalRequestUi, Ctx, FrameData, UiEvent};
 use crate::files;
 use crate::history;
 use crate::hotkeys;
+use crate::printing;
 use crate::host;
 use freodesk_core::id;
 use freodesk_core::protocol::Message;
@@ -60,6 +61,19 @@ pub struct App {
     trust_input: String,
     /// Галочка «доверять этому устройству» в запросе на подключение.
     approval_trust: bool,
+    /// Документы, полученные для печати на принтере оператора.
+    prints: Vec<PrintItem>,
+    /// Принтеры этого компьютера (для выбора при печати).
+    printers: Vec<String>,
+    /// Список принтеров уже прочитан в этой сессии.
+    printers_loaded: bool,
+}
+
+/// Документ, ожидающий печати на локальном принтере.
+pub struct PrintItem {
+    id: u32,
+    name: String,
+    path: String,
 }
 
 impl App {
@@ -110,6 +124,9 @@ impl App {
             history_at: Instant::now(),
             trust_input: String::new(),
             approval_trust: false,
+            prints: Vec::new(),
+            printers: Vec::new(),
+            printers_loaded: false,
         };
         // Перехват горячих клавиш: клавиши уходят на удалённый ПК скан-кодами.
         {
@@ -186,6 +203,12 @@ impl App {
                     self.error = Some(text);
                 }
                 UiEvent::Status(text) => self.status = text,
+                UiEvent::PrintReady { id, name, path } => {
+                    self.push_log(format!("Документ готов к печати: {name}"));
+                    if !self.prints.iter().any(|item| item.id == id) {
+                        self.prints.push(PrintItem { id, name, path });
+                    }
+                }
                 UiEvent::Approval(req) => {
                     self.approval = Some(req);
                 }
@@ -205,6 +228,8 @@ impl App {
                     ));
                     self.status = format!("Подключено: {peer_name}");
                     self.show_viewer = true;
+                    // Список принтеров читается при первом показе блока «Печать».
+                    self.printers_loaded = false;
                 }
                 UiEvent::SessionEnded { reason } => {
                     self.push_log(format!("Сессия завершена: {reason}"));
@@ -213,6 +238,7 @@ impl App {
                     self.pending_frame = None;
                     self.primary_down = false;
                     self.secondary_down = false;
+                    self.prints.clear();
                 }
                 UiEvent::Control {
                     remote_active,
@@ -827,6 +853,125 @@ impl App {
                 });
             }
 
+            // --- печать: документы с удалённого ПК на принтер оператора ---
+            if busy && self
+                .ctx
+                .remote_allows(freodesk_core::permissions::PermissionSet::PRINT)
+            {
+                // Копия списка: интерфейс внутри замыкания меняет self.
+                let items: Vec<(u32, String, String)> = self
+                    .prints
+                    .iter()
+                    .map(|item| (item.id, item.name.clone(), item.path.clone()))
+                    .collect();
+                if !self.printers_loaded {
+                    self.printers_loaded = true;
+                    self.printers = printing::list_printers();
+                }
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Печать").strong().size(16.0));
+                    ui.label(
+                        egui::RichText::new(
+                            "Документ, отправленный на принтер «Free-Desk Printer» на удалённом \
+                             ПК, появляется здесь. Выберите свой принтер и нажмите «Печать».",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        let selected = if self.settings.print_printer.is_empty() {
+                            "Принтер по умолчанию".to_string()
+                        } else {
+                            self.settings.print_printer.clone()
+                        };
+                        let mut chosen = self.settings.print_printer.clone();
+                        egui::ComboBox::from_id_source("print_printer")
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut chosen,
+                                    String::new(),
+                                    "Принтер по умолчанию",
+                                );
+                                for name in self.printers.clone() {
+                                    ui.selectable_value(&mut chosen, name.clone(), name);
+                                }
+                            });
+                        if chosen != self.settings.print_printer {
+                            self.settings.print_printer = chosen;
+                            self.ctx.save();
+                        }
+                        if ui.button("Обновить список принтеров").clicked() {
+                            self.printers = printing::list_printers();
+                            if self.printers.is_empty() {
+                                self.push_log("Принтеры не найдены".to_string());
+                            }
+                        }
+                    });
+                    if items.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Заданий печати пока нет.")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    let mut done: Vec<u32> = Vec::new();
+                    for (id, name, path) in &items {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("• {name} — {path}"));
+                            if ui.button("Печать").clicked() {
+                                let printer = self.settings.print_printer.clone();
+                                let (ok, note) = match printing::print_file(path, &printer) {
+                                    Ok(()) => (
+                                        true,
+                                        format!(
+                                            "отправлено: {}",
+                                            if printer.is_empty() {
+                                                "принтер по умолчанию"
+                                            } else {
+                                                printer.as_str()
+                                            }
+                                        ),
+                                    ),
+                                    Err(e) => (false, e),
+                                };
+                                audit::record(
+                                    freodesk_core::audit::AuditRecord::new(
+                                        freodesk_core::audit::AuditEvent::PrintJob,
+                                        audit::session(),
+                                        "я (оператор)",
+                                    )
+                                    .with_result(if ok { "ok" } else { "error" })
+                                    .with_detail("file", name.clone())
+                                    .with_detail("note", note.clone()),
+                                );
+                                self.ctx.send_input(Message::PrintResult {
+                                    id: *id,
+                                    ok,
+                                    note: note.clone(),
+                                });
+                                self.push_log(if ok {
+                                    format!("Документ «{name}» отправлен на печать")
+                                } else {
+                                    format!("Не удалось напечатать «{name}»: {note}")
+                                });
+                                if ok {
+                                    done.push(*id);
+                                }
+                            }
+                            if ui.button("Удалить").clicked() {
+                                let _ = std::fs::remove_file(path);
+                                done.push(*id);
+                            }
+                        });
+                    }
+                    if !done.is_empty() {
+                        self.prints.retain(|item| !done.contains(&item.id));
+                    }
+                });
+            }
+
             let recent = self.ctx.snapshot().recent_targets;
             if !recent.is_empty() {
                 ui.add_space(6.0);
@@ -1211,6 +1356,63 @@ impl App {
                      при подключении или кнопка звука на телефоне. Захват идёт через WASAPI \
                      (loopback), качество — 16 бит, без перекодирования в тяжёлые форматы.",
                 )
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Печать оператору").strong());
+            let mut allow = self.settings.allow_print;
+            if ui
+                .checkbox(
+                    &mut allow,
+                    "Разрешить печать документов с этого ПК на принтер оператора",
+                )
+                .changed()
+            {
+                self.settings.allow_print = allow;
+                self.ctx.save();
+            }
+            ui.label(
+                egui::RichText::new(
+                    "По умолчанию выключено. Кроме этой галочки нужно право «печать» в \
+                     профиле прав — без него задание не уйдёт даже при включённой галочке.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Установить принтер «Free-Desk Printer»").clicked() {
+                    match printing::install_virtual_printer() {
+                        Ok(text) => self.push_log(format!(
+                            "Принтер «{}» готов: {}",
+                            printing::PRINTER_NAME,
+                            text.trim()
+                        )),
+                        Err(e) => self.push_log(format!(
+                            "Не удалось установить принтер: {e}. Запустите Free-Desk от имени \
+                             администратора."
+                        )),
+                    }
+                }
+                if ui.button("Открыть папку заданий").clicked() {
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("explorer")
+                            .arg(printing::spool_dir())
+                            .spawn();
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "Папка заданий: {} — всё, что печатается на «{}», появляется здесь и \
+                     уходит оператору во время сессии.",
+                    printing::spool_dir().display(),
+                    printing::PRINTER_NAME
+                ))
                 .small()
                 .weak(),
             );

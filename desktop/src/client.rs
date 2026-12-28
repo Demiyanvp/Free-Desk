@@ -198,6 +198,17 @@ async fn run(
             }
         };
         match msg {
+            Message::PrintOffer { id, name, size } => {
+                if !ctx.remote_allows(freodesk_core::permissions::PermissionSet::PRINT) {
+                    ctx.log("Задание печати отклонено: удалённый ПК не разрешает печать".to_string());
+                    continue;
+                }
+                files::mark_print(id, &name);
+                ctx.log(format!(
+                    "Удалённый ПК печатает документ «{name}» ({} Б) — выбирайте принтер",
+                    size
+                ));
+            }
             Message::Permissions { profile } => {
                 ctx.set_remote(profile);
                 audit::record(

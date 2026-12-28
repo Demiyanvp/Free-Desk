@@ -10,6 +10,7 @@ use crate::files;
 use crate::history;
 use crate::input;
 use crate::owner::OwnerMonitor;
+use crate::printing;
 use freodesk_core::net::{ChannelReader, ChannelWriter, Transport};
 use freodesk_core::audit::AuditEvent;
 use freodesk_core::permissions::{PermissionSet, PermissionProfile};
@@ -564,6 +565,16 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         guard.clone(),
         client_control.clone(),
     ));
+    // Задания печати: только если владелец ПК разрешил печать и профиль прав её даёт.
+    let print_stop = Arc::new(AtomicBool::new(false));
+    if cfg.allow_print && profile.allows(PermissionSet::PRINT) {
+        printing::spawn_spool_watcher(ctx.clone(), print_stop.clone());
+        ctx.log(format!(
+            "Печать разрешена: документы для «{}» уходят оператору из папки {}",
+            printing::PRINTER_NAME,
+            printing::spool_dir().display()
+        ));
+    }
     let clip_task = if profile.allows(PermissionSet::CLIPBOARD_READ) {
         tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()))
     } else {
@@ -582,6 +593,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     .await;
 
     ctx.session_kill.store(true, Ordering::SeqCst);
+    print_stop.store(true, Ordering::SeqCst);
     stop_capture.store(true, Ordering::SeqCst);
     audio_stop.store(true, Ordering::SeqCst);
     audio_task.abort();
@@ -1035,6 +1047,23 @@ async fn input_loop(
                         input_allowed: ctx.input_allowed.load(Ordering::SeqCst),
                     });
                 }
+            }
+            Message::PrintResult { id, ok, note } => {
+                audit::record(
+                    freodesk_core::audit::AuditRecord::new(
+                        AuditEvent::PrintJob,
+                        audit::session(),
+                        ctx.peer_label(),
+                    )
+                    .with_result(if ok { "ok" } else { "error" })
+                    .with_detail("job", id.to_string())
+                    .with_detail("note", note.clone()),
+                );
+                ctx.log(if ok {
+                    format!("Оператор напечатал задание {id}: {note}")
+                } else {
+                    format!("Печать задания {id} не удалась: {note}")
+                });
             }
             Message::FileStart { id, name, size } => {
                 if perms.allows(PermissionSet::FILE_TRANSFER) {

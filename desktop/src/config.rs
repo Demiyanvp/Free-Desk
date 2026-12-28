@@ -94,6 +94,12 @@ pub struct Config {
     /// Передавать звук с этого компьютера подключённым клиентам.
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
+    /// Разрешить печать документов с этого ПК на принтер оператора.
+    #[serde(default)]
+    pub allow_print: bool,
+    /// Локальный принтер оператора для печати полученных документов.
+    #[serde(default)]
+    pub print_printer: String,
     /// Вести журнал событий (JSONL рядом с настройками).
     #[serde(default = "default_true")]
     pub audit_enabled: bool,
@@ -152,6 +158,8 @@ impl Config {
             owner_return_delay_ms: default_return_delay(),
             intercept_hotkeys: false,
             audio_enabled: true,
+            allow_print: false,
+            print_printer: String::new(),
             audit_enabled: true,
             audit_max_mb: default_audit_size(),
             audit_retention_days: default_audit_retention(),

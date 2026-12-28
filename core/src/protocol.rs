@@ -68,6 +68,10 @@ pub const MSG_SPECIAL_KEY: u8 = 0x1a;
 pub const MSG_SCAN_KEY: u8 = 0x1b;
 /// Профиль прав клиента в этой сессии.
 pub const MSG_PERMISSIONS: u8 = 0x1c;
+/// Задание печати: документ напечатан на управляемом ПК.
+pub const MSG_PRINT_OFFER: u8 = 0x1d;
+/// Итог печати у оператора.
+pub const MSG_PRINT_RESULT: u8 = 0x1e;
 
 /// Служебные комбинации для `SpecialKey.kind`.
 pub mod special_key {
@@ -249,6 +253,18 @@ pub enum Message {
     /// Служебная комбинация (см. `special_key`).
     SpecialKey {
         kind: u8,
+    },
+    /// Задание печати: пакет байт приходит обычным файловым каналом с тем же `id`.
+    PrintOffer {
+        id: u32,
+        name: String,
+        size: u64,
+    },
+    /// Чем закончилась печать у оператора.
+    PrintResult {
+        id: u32,
+        ok: bool,
+        note: String,
     },
     /// Профиль прав, назначенный владельцем ПК.
     Permissions {
@@ -568,6 +584,18 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             w.u8(MSG_SPECIAL_KEY);
             w.u8(*kind);
         }
+        Message::PrintOffer { id, name, size } => {
+            w.u8(MSG_PRINT_OFFER);
+            w.u32_le(*id);
+            w.string(name);
+            w.u64_le(*size);
+        }
+        Message::PrintResult { id, ok, note } => {
+            w.u8(MSG_PRINT_RESULT);
+            w.u32_le(*id);
+            w.u8(if *ok { 1 } else { 0 });
+            w.string(note);
+        }
         Message::Permissions { profile } => {
             w.u8(MSG_PERMISSIONS);
             let bytes = profile.encode();
@@ -745,6 +773,16 @@ pub fn decode(body: &[u8]) -> Result<Message, ProtocolError> {
             Ok(Message::FileChunk { id, data })
         }
         MSG_SPECIAL_KEY => Ok(Message::SpecialKey { kind: r.u8()? }),
+        MSG_PRINT_OFFER => Ok(Message::PrintOffer {
+            id: r.u32_le()?,
+            name: r.string()?,
+            size: r.u64_le()?,
+        }),
+        MSG_PRINT_RESULT => Ok(Message::PrintResult {
+            id: r.u32_le()?,
+            ok: r.u8()? != 0,
+            note: r.string()?,
+        }),
         MSG_PERMISSIONS => Ok(Message::Permissions {
             profile: crate::permissions::PermissionProfile::decode([r.u8()?, r.u8()?, r.u8()?]),
         }),
@@ -922,6 +960,16 @@ mod tests {
         roundtrip(&Message::FileCancel { id: 3, reason: 1 });
         roundtrip(&Message::SpecialKey {
             kind: special_key::CTRL_ALT_DEL,
+        });
+        roundtrip(&Message::PrintOffer {
+            id: 9,
+            name: "накладная.pdf".to_string(),
+            size: 123_456,
+        });
+        roundtrip(&Message::PrintResult {
+            id: 9,
+            ok: true,
+            note: "напечатано".to_string(),
         });
         for kind in crate::permissions::ProfileKind::ALL {
             roundtrip(&Message::Permissions {

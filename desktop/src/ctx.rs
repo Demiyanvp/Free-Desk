@@ -46,6 +46,12 @@ pub enum UiEvent {
     },
     /// Промежуточный статус (например, «Ожидание подтверждения…»).
     Status(String),
+    /// Задание печати получено полностью: имя, путь и номер задания.
+    PrintReady {
+        id: u32,
+        name: String,
+        path: String,
+    },
 }
 
 pub struct Ctx {

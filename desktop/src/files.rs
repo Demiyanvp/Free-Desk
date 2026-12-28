@@ -4,7 +4,7 @@
 //! Принятые файлы складываются в «Загрузки\Free-Desk», отправка идёт из отдельного
 //! потока с ожиданием места в очереди, чтобы куски не терялись.
 
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, UiEvent};
 use freodesk_core::protocol::{Message, MAX_FILE_CHUNK};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -27,6 +27,19 @@ struct Incoming {
 fn incoming() -> &'static Mutex<HashMap<u32, Incoming>> {
     static MAP: OnceLock<Mutex<HashMap<u32, Incoming>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Номера заданий, которые принимаются как документ на печать (а не файл).
+fn print_jobs() -> &'static Mutex<HashMap<u32, String>> {
+    static MAP: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Отметить номер как задание печати: имя документа нужно для интерфейса.
+pub fn mark_print(id: u32, name: &str) {
+    if let Ok(mut map) = print_jobs().lock() {
+        map.insert(id, name.to_string());
+    }
 }
 
 fn next_id() -> u32 {
@@ -182,16 +195,32 @@ pub fn finish(ctx: &Arc<Ctx>, id: u32) {
     };
     if let Some(item) = item {
         let _ = item.file.sync_all();
-        ctx.log(format!(
-            "Файл сохранён: {} ({})",
-            item.path.display(),
-            human_size(item.written)
-        ));
+        let print_name = print_jobs().lock().ok().and_then(|mut m| m.remove(&id));
+        if let Some(name) = print_name {
+            ctx.log(format!(
+                "Документ на печать получен: {name} ({})",
+                human_size(item.written)
+            ));
+            ctx.emit(UiEvent::PrintReady {
+                id,
+                name,
+                path: item.path.display().to_string(),
+            });
+        } else {
+            ctx.log(format!(
+                "Файл сохранён: {} ({})",
+                item.path.display(),
+                human_size(item.written)
+            ));
+        }
     }
 }
 
 /// Приём отменён.
 pub fn cancel(ctx: &Arc<Ctx>, id: u32) {
+    if let Ok(mut map) = print_jobs().lock() {
+        map.remove(&id);
+    }
     let item = match incoming().lock() {
         Ok(mut map) => map.remove(&id),
         Err(_) => None,
