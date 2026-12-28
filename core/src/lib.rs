@@ -3,6 +3,7 @@
 //! Модули:
 //! - [`protocol`] — бинарный протокол сообщений (см. `docs/PROTOCOL.md`);
 //! - [`permissions`] — профили прав (`PermissionProfile`);
+//! - [`audit`] — журнал событий JSONL;
 //! - [`crypto`] — шифрование сессии X25519 + ChaCha20-Poly1305;
 //! - [`id`] — генерация 9-значного ID компьютера;
 //! - [`net`] — транспорты TCP/UDP и шифрованный канал;
@@ -12,6 +13,7 @@
 //! - [`video`] — кодирование/декодирование JPEG-кадров экрана;
 //! - [`discovery`] — поиск компьютеров в локальной сети (UDP-broadcast).
 
+pub mod audit;
 pub mod client;
 pub mod crypto;
 pub mod discovery;

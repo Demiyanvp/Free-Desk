@@ -1,7 +1,8 @@
 //! Интерфейс Free-Desk (полностью на русском языке).
 
+use crate::audit;
 use crate::client::{self, Target};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::ctx::{ApprovalRequestUi, Ctx, FrameData, UiEvent};
 use crate::files;
 use crate::history;
@@ -586,6 +587,14 @@ impl App {
             self.settings.trusted = g.trusted.clone();
         }
         self.ctx.save();
+        audit::record(
+            freodesk_core::audit::AuditRecord::new(
+                freodesk_core::audit::AuditEvent::DeviceTrust,
+                audit::session(),
+                name,
+            )
+            .with_device(id::format_id(id_value)),
+        );
         self.push_log(format!(
             "«{name}» (ID {}) добавлено в доверенные: подтверждение больше не потребуется.",
             id::format_id(id_value)
@@ -599,6 +608,14 @@ impl App {
             self.settings.trusted = g.trusted.clone();
         }
         self.ctx.save();
+        audit::record(
+            freodesk_core::audit::AuditRecord::new(
+                freodesk_core::audit::AuditEvent::DeviceRevoke,
+                audit::session(),
+                "владелец ПК",
+            )
+            .with_device(id::format_id(id_value)),
+        );
         self.push_log(format!(
             "Устройство {} удалено из доверенных: снова потребуется подтверждение.",
             id::format_id(id_value)
@@ -1197,6 +1214,93 @@ impl App {
                 .small()
                 .weak(),
             );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Журнал событий").strong());
+            let mut enabled = self.settings.audit_enabled;
+            if ui
+                .checkbox(
+                    &mut enabled,
+                    "Вести журнал (audit.jsonl рядом с программой)",
+                )
+                .changed()
+            {
+                self.settings.audit_enabled = enabled;
+                if enabled {
+                    audit::init(
+                        config::app_dir(),
+                        self.settings.audit_max_mb.max(1) * 1024 * 1024,
+                        self.settings.audit_retention_days,
+                    );
+                } else {
+                    audit::disable();
+                }
+                self.ctx.save();
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.settings.audit_max_mb, 1..=64)
+                        .text("МБ до ротации"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.audit_retention_days, 0..=365)
+                        .text("дней хранения"),
+                );
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Пишутся только факты: начало и конец сессии, вход и отказ, смена прав, \
+                     файлы, печать, служебные и горячие клавиши, доверие к устройству. \
+                     Содержимое буфера обмена, файлов и нажатых клавиш не записывается никогда.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Открыть папку").clicked() {
+                    if let Some(dir) = audit::dir() {
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                        }
+                    }
+                }
+                if ui.button("Экспорт JSONL").clicked() {
+                    let dest = files::download_dir().join(format!(
+                        "freodesk-audit-{}.jsonl",
+                        freodesk_core::audit::timestamp_now()
+                            .replace(['-', ':'], "")
+                            .replace('T', "-")
+                            .replace('Z', "")
+                    ));
+                    match audit::export(&dest) {
+                        Ok(lines) => self.push_log(format!(
+                            "Журнал выгружен: {} строк в {}",
+                            lines,
+                            dest.display()
+                        )),
+                        Err(e) => self.push_log(format!("Не удалось выгрузить журнал: {e}")),
+                    }
+                }
+            });
+            let records = audit::recent(15);
+            if records.is_empty() {
+                ui.label(egui::RichText::new("Записей пока нет").small().weak());
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for record in records.iter().rev() {
+                            ui.label(egui::RichText::new(record.summary()).small().monospace());
+                        }
+                    });
+            }
         });
 
         ui.add_space(8.0);

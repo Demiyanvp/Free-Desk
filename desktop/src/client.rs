@@ -2,6 +2,7 @@
 //! просмотр экрана и отправка ввода.
 
 use crate::files;
+use crate::audit;
 use crate::ctx::{Ctx, FrameData, UiEvent};
 use freodesk_core::client::ServerAddr;
 use freodesk_core::protocol::Message;
@@ -77,6 +78,17 @@ async fn run(
     ctx.session_active.store(true, Ordering::SeqCst);
     ctx.view_only.store(view_only, Ordering::SeqCst);
     ctx.set_session_peer(hs.peer_name.clone(), via.clone());
+    let audit_session = audit::begin_session();
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(
+            freodesk_core::audit::AuditEvent::SessionStart,
+            audit_session,
+            "я (оператор)",
+        )
+        .with_device(freodesk_core::id::format_id(hs.peer_id))
+        .with_detail("peer", hs.peer_name.clone())
+        .with_detail("via", via.clone()),
+    );
     ctx.emit(UiEvent::SessionStarted {
         peer_name: hs.peer_name.clone(),
         peer_id: hs.peer_id,
@@ -188,6 +200,15 @@ async fn run(
         match msg {
             Message::Permissions { profile } => {
                 ctx.set_remote(profile);
+                audit::record(
+                    freodesk_core::audit::AuditRecord::new(
+                        freodesk_core::audit::AuditEvent::PermissionChange,
+                        audit::session(),
+                        "удалённый ПК",
+                    )
+                    .with_detail("profile", profile.label())
+                    .with_detail("allowed", profile.permissions.describe()),
+                );
                 ctx.log(format!(
                     "Удалённый ПК назначил права: {} ({})",
                     profile.label(),
@@ -290,6 +311,15 @@ async fn run(
     ctx.remote_active.store(false, Ordering::SeqCst);
     ctx.view_only.store(false, Ordering::SeqCst);
     ctx.status("");
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(
+            freodesk_core::audit::AuditEvent::SessionEnd,
+            audit::session(),
+            "я (оператор)",
+        )
+        .with_detail("reason", reason.clone()),
+    );
+    audit::end_session();
     ctx.emit(UiEvent::SessionEnded {
         reason: reason.clone(),
     });

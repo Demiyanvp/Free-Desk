@@ -36,6 +36,14 @@ fn default_return_delay() -> u64 {
     1000
 }
 
+fn default_audit_size() -> u64 {
+    8
+}
+
+fn default_audit_retention() -> u64 {
+    30
+}
+
 fn default_profile_kind() -> u8 {
     freodesk_core::permissions::ProfileKind::Full.to_u8()
 }
@@ -86,6 +94,15 @@ pub struct Config {
     /// Передавать звук с этого компьютера подключённым клиентам.
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
+    /// Вести журнал событий (JSONL рядом с настройками).
+    #[serde(default = "default_true")]
+    pub audit_enabled: bool,
+    /// Предел размера файла журнала в мегабайтах (после — ротация).
+    #[serde(default = "default_audit_size")]
+    pub audit_max_mb: u64,
+    /// Сколько дней хранить старые файлы журнала (0 — не удалять).
+    #[serde(default = "default_audit_retention")]
+    pub audit_retention_days: u64,
     /// Профиль прав, который этот компьютер даёт подключённым клиентам.
     #[serde(default = "default_profile_kind")]
     pub profile_kind: u8,
@@ -135,6 +152,9 @@ impl Config {
             owner_return_delay_ms: default_return_delay(),
             intercept_hotkeys: false,
             audio_enabled: true,
+            audit_enabled: true,
+            audit_max_mb: default_audit_size(),
+            audit_retention_days: default_audit_retention(),
             profile_kind: default_profile_kind(),
             custom_permissions: freodesk_core::permissions::PermissionSet::all().bits(),
             allow_input_by_default: true,
@@ -210,6 +230,14 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Папка программы: там лежат `freodesk.json` и журнал `audit.jsonl`.
+pub fn app_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Путь к файлу настроек: рядом с исполняемым файлом (портативный режим).

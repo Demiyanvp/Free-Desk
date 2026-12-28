@@ -2,6 +2,7 @@
 //! через сервер сигналинга, трансляция экрана, приём ввода и
 //! перехват управления владельцем.
 
+use crate::audit;
 use crate::audio;
 use crate::capture::{self, Capture};
 use crate::ctx::{ApprovalRequestUi, Ctx, UiEvent};
@@ -10,6 +11,7 @@ use crate::history;
 use crate::input;
 use crate::owner::OwnerMonitor;
 use freodesk_core::net::{ChannelReader, ChannelWriter, Transport};
+use freodesk_core::audit::AuditEvent;
 use freodesk_core::permissions::{PermissionSet, PermissionProfile};
 use freodesk_core::protocol::{scan_flags, special_key, AuthMode, Message};
 use freodesk_core::session::{self, ApprovalRequest};
@@ -351,6 +353,13 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
                     id: 0,
                     name: String::new(),
                 });
+            audit::record(
+                freodesk_core::audit::AuditRecord::new(AuditEvent::AuthFail, 0, who.name.clone())
+                    .with_device(freodesk_core::id::format_id(who.id))
+                    .with_result("denied")
+                    .with_detail("reason", reason.clone())
+                    .with_detail("addr", peer.clone()),
+            );
             history::add(history::Entry {
                 time_ms: history::now_ms(),
                 name: who.name,
@@ -389,6 +398,22 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         ));
     }
     ctx.set_session_peer(hs.peer_name.clone(), via.clone());
+    let audit_session = audit::begin_session();
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(
+            AuditEvent::SessionStart,
+            audit_session,
+            hs.peer_name.clone(),
+        )
+        .with_device(freodesk_core::id::format_id(hs.peer_id))
+        .with_detail("via", via.clone())
+        .with_detail("peer", peer.clone()),
+    );
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(AuditEvent::AuthOk, audit_session, hs.peer_name.clone())
+            .with_device(freodesk_core::id::format_id(hs.peer_id))
+            .with_detail("mode", if trusted_device { "доверенное устройство" } else { "PIN или подтверждение" }),
+    );
     ctx.emit(UiEvent::SessionStarted {
         peer_name: hs.peer_name.clone(),
         peer_id: hs.peer_id,
@@ -415,6 +440,11 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
             .await;
     }
     ctx.log(format!("Профиль прав для подключения: {}", profile.label()));
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(AuditEvent::PermissionChange, audit_session, "владелец ПК")
+            .with_detail("profile", profile.label())
+            .with_detail("allowed", profile.permissions.describe()),
+    );
     if !profile.allows(PermissionSet::CONTROL_INPUT) {
         ctx.input_allowed.store(false, Ordering::SeqCst);
         ctx.log("Управление вводом закрыто профилем прав: сессия идёт в режиме просмотра".to_string());
@@ -566,6 +596,12 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     ctx.emit(UiEvent::SessionEnded {
         reason: reason.clone(),
     });
+    audit::record(
+        freodesk_core::audit::AuditRecord::new(AuditEvent::SessionEnd, audit_session, hs.peer_name.clone())
+            .with_device(freodesk_core::id::format_id(hs.peer_id))
+            .with_detail("reason", reason.clone()),
+    );
+    audit::end_session();
     ctx.log(format!("Сессия завершена: {reason}"));
 }
 
@@ -901,6 +937,16 @@ async fn input_loop(
                 }
             }
             Message::SpecialKey { kind } => {
+                let denied = !perms.allows(PermissionSet::SPECIAL_KEYS) || !allowed;
+                audit::record(
+                    freodesk_core::audit::AuditRecord::new(
+                        AuditEvent::SpecialKey,
+                        audit::session(),
+                        ctx.peer_label(),
+                    )
+                    .with_result(if denied { "denied" } else { "ok" })
+                    .with_detail("key", if kind == special_key::CTRL_ALT_DEL { "ctrl+alt+del" } else { "другая" }),
+                );
                 if !perms.allows(PermissionSet::SPECIAL_KEYS) {
                     ctx.log("Служебная клавиша отклонена: профиль прав её не разрешает".to_string());
                 } else if allowed {
@@ -921,6 +967,17 @@ async fn input_loop(
                 flags,
                 down,
             } => {
+                if !perms.allows(PermissionSet::HOTKEYS) || !allowed {
+                    audit::record(
+                        freodesk_core::audit::AuditRecord::new(
+                            AuditEvent::Hotkey,
+                            audit::session(),
+                            ctx.peer_label(),
+                        )
+                        .with_result("denied")
+                        .with_detail("scan", format!("0x{scan_code:02x}")),
+                    );
+                }
                 if !perms.allows(PermissionSet::HOTKEYS) {
                     ctx.log("Горячие клавиши отклонены: профиль прав их не разрешает".to_string());
                 } else if allowed {
@@ -931,6 +988,16 @@ async fn input_loop(
             }
             Message::ClipboardText { text } => {
                 if !perms.allows(PermissionSet::CLIPBOARD_WRITE) {
+                    // Текст буфера в журнал не пишем — только факт запрета.
+                    audit::record(
+                        freodesk_core::audit::AuditRecord::new(
+                            AuditEvent::PermissionChange,
+                            audit::session(),
+                            ctx.peer_label(),
+                        )
+                        .with_result("denied")
+                        .with_detail("action", "запись буфера обмена"),
+                    );
                     continue;
                 }
                 guard.set_clipboard_seen(text.clone());
@@ -971,8 +1038,27 @@ async fn input_loop(
             }
             Message::FileStart { id, name, size } => {
                 if perms.allows(PermissionSet::FILE_TRANSFER) {
+                    audit::record(
+                        freodesk_core::audit::AuditRecord::new(
+                            AuditEvent::FileTransfer,
+                            audit::session(),
+                            ctx.peer_label(),
+                        )
+                        .with_result("ok")
+                        .with_detail("file", name.clone())
+                        .with_detail("size", size.to_string()),
+                    );
                     files::begin(ctx, id, &name, size)
                 } else {
+                    audit::record(
+                        freodesk_core::audit::AuditRecord::new(
+                            AuditEvent::FileTransfer,
+                            audit::session(),
+                            ctx.peer_label(),
+                        )
+                        .with_result("denied")
+                        .with_detail("file", name.clone()),
+                    );
                     ctx.log("Передача файлов отклонена: профиль прав её не разрешает".to_string());
                 }
             }
