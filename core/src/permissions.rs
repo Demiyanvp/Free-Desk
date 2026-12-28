@@ -36,6 +36,8 @@ impl PermissionSet {
     pub const SPECIAL_KEYS: u16 = 1 << 7;
     /// Горячие клавиши (`Alt+Tab`, `Win`, `F1`–`F12`).
     pub const HOTKEYS: u16 = 1 << 8;
+    /// Просмотр журнала событий.
+    pub const VIEW_AUDIT: u16 = 1 << 9;
 
     /// Все известные флаги.
     pub const KNOWN: u16 = Self::VIEW_SCREEN
@@ -46,7 +48,8 @@ impl PermissionSet {
         | Self::AUDIO
         | Self::PRINT
         | Self::SPECIAL_KEYS
-        | Self::HOTKEYS;
+        | Self::HOTKEYS
+        | Self::VIEW_AUDIT;
 
     /// Пустой набор: не разрешено ничего.
     pub const fn none() -> Self {
@@ -103,16 +106,17 @@ impl PermissionSet {
 
     /// Короткое описание для интерфейса.
     pub fn describe(self) -> String {
-        const NAMES: [(u16, &str); 9] = [
-            (Self::VIEW_SCREEN, "экран"),
-            (Self::CONTROL_INPUT, "управление"),
-            (Self::CLIPBOARD_READ, "чтение буфера"),
-            (Self::CLIPBOARD_WRITE, "запись буфера"),
-            (Self::FILE_TRANSFER, "файлы"),
-            (Self::AUDIO, "звук"),
-            (Self::PRINT, "печать"),
-            (Self::SPECIAL_KEYS, "служебные клавиши"),
-            (Self::HOTKEYS, "горячие клавиши"),
+        const NAMES: [(u16, &str); 10] = [
+            (PermissionSet::VIEW_SCREEN, "экран"),
+            (PermissionSet::CONTROL_INPUT, "управление"),
+            (PermissionSet::CLIPBOARD_READ, "чтение буфера"),
+            (PermissionSet::CLIPBOARD_WRITE, "запись буфера"),
+            (PermissionSet::FILE_TRANSFER, "файлы"),
+            (PermissionSet::AUDIO, "звук"),
+            (PermissionSet::PRINT, "печать"),
+            (PermissionSet::SPECIAL_KEYS, "служебные клавиши"),
+            (PermissionSet::HOTKEYS, "горячие клавиши"),
+            (PermissionSet::VIEW_AUDIT, "журнал событий"),
         ];
         let mut parts: Vec<&str> = Vec::new();
         for (flag, name) in NAMES {
@@ -317,6 +321,7 @@ mod tests {
             PermissionSet::PRINT,
             PermissionSet::SPECIAL_KEYS,
             PermissionSet::HOTKEYS,
+            PermissionSet::VIEW_AUDIT,
         ] {
             assert!(profile.allows(flag));
         }
