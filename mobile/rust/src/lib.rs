@@ -9,7 +9,7 @@ use freodesk_core::protocol::Message;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use jni::JNIEnv;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
@@ -30,6 +30,37 @@ impl Default for FrameSlot {
     }
 }
 
+/// Сколько звука держим в буфере, байт (примерно полсекунды стерео 48 кГц).
+const AUDIO_LIMIT: usize = 96_000;
+
+/// Буфер принятого звука: куски (частота, каналы, 16-битные отсчёты).
+#[derive(Default)]
+struct AudioSlot {
+    chunks: VecDeque<(u16, u8, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl AudioSlot {
+    fn push(&mut self, sample_rate: u16, channels: u8, pcm: Vec<u8>) {
+        self.bytes += pcm.len();
+        self.chunks.push_back((sample_rate, channels, pcm));
+        while self.bytes > AUDIO_LIMIT {
+            match self.chunks.pop_front() {
+                Some((_, _, old)) => self.bytes -= old.len(),
+                None => break,
+            }
+        }
+    }
+
+    fn take(&mut self) -> Option<(u16, u8, Vec<u8>)> {
+        let item = self.chunks.pop_front();
+        if let Some((_, _, ref pcm)) = item {
+            self.bytes -= pcm.len();
+        }
+        item
+    }
+}
+
 struct Session {
     input: mpsc::Sender<Message>,
     latest: Arc<Mutex<FrameSlot>>,
@@ -38,6 +69,8 @@ struct Session {
     input_allowed: Arc<AtomicBool>,
     /// Управление сейчас у владельца ПК (перехват или блокировка).
     owner_local: Arc<AtomicBool>,
+    /// Принятый звук с компьютера.
+    audio: Arc<Mutex<AudioSlot>>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<i64, Arc<Session>>>> = OnceLock::new();
@@ -90,6 +123,7 @@ fn start(
     let kill = Arc::new(AtomicBool::new(false));
     let input_allowed = Arc::new(AtomicBool::new(true));
     let owner_local = Arc::new(AtomicBool::new(false));
+    let audio_slot = Arc::new(Mutex::new(AudioSlot::default()));
 
     let session = Arc::new(Session {
         input: tx,
@@ -97,6 +131,7 @@ fn start(
         kill: kill.clone(),
         input_allowed: input_allowed.clone(),
         owner_local: owner_local.clone(),
+        audio: audio_slot.clone(),
     });
     if let Ok(mut map) = sessions().lock() {
         map.insert(handle, session);
@@ -183,6 +218,16 @@ fn start(
                     }
                     Ok(Message::Ping { ts }) => {
                         let _ = writer.lock().await.send(&Message::Pong { ts }).await;
+                    }
+                    Ok(Message::AudioFrame {
+                        sample_rate,
+                        channels,
+                        pcm,
+                        ..
+                    }) => {
+                        if let Ok(mut slot) = audio_slot.lock() {
+                            slot.push(sample_rate, channels, pcm);
+                        }
                     }
                     Ok(Message::InputToggle { allowed }) => {
                         input_allowed.store(allowed, Ordering::SeqCst);
@@ -433,6 +478,46 @@ pub extern "system" fn Java_ru_freodesk_mobile_Native_setClipboard<'local>(
     let text = byte_string(&mut env, &text);
     if let Some(s) = session_of(handle as i64) {
         let _ = s.input.try_send(Message::ClipboardText { text });
+    }
+}
+
+/// Забрать очередной кусок звука: [каналы][частота u16 LE][16-битные отсчёты].
+/// `null` — новых кусков нет.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_readAudio<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jbyteArray {
+    let session = match session_of(handle as i64) {
+        Some(s) => s,
+        None => return std::ptr::null_mut(),
+    };
+    let taken = match session.audio.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(_) => None,
+    };
+    let (sample_rate, channels, pcm) = match taken {
+        Some(item) => item,
+        None => return std::ptr::null_mut(),
+    };
+    let mut payload = Vec::with_capacity(pcm.len() + 3);
+    payload.push(channels);
+    payload.extend_from_slice(&sample_rate.to_le_bytes());
+    payload.extend_from_slice(&pcm);
+    to_java_bytes(&mut env, &payload)
+}
+
+/// Включить или выключить приём звука с компьютера.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_setAudio(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    want: jboolean,
+) {
+    if let Some(s) = session_of(handle as i64) {
+        let _ = s.input.try_send(Message::AudioRequest { want: want != 0 });
     }
 }
 

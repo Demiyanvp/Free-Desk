@@ -69,6 +69,8 @@ pub struct Ctx {
     pub input_allowed: AtomicBool,
     /// Удалённая сторона сейчас управляет компьютером.
     pub remote_active: AtomicBool,
+    /// Передавать ли звук с этого компьютера (настройка хоста).
+    pub audio_enabled: AtomicBool,
     /// Клиент подключён в режиме «только просмотр»: ввод не отправляется.
     pub view_only: AtomicBool,
     /// Виртуальная мышь клиента, которая рисуется на экране ПК.
@@ -89,6 +91,7 @@ impl Ctx {
     pub fn new(cfg: Config) -> Arc<Self> {
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let allow = cfg.allow_input_by_default;
+        let audio = cfg.audio_enabled;
         let delay = cfg.owner_return_delay_ms;
         let ctx = Arc::new(Self {
             cfg: Mutex::new(cfg),
@@ -103,6 +106,7 @@ impl Ctx {
             session_active: AtomicBool::new(false),
             input_allowed: AtomicBool::new(allow),
             remote_active: AtomicBool::new(false),
+            audio_enabled: AtomicBool::new(audio),
             view_only: AtomicBool::new(false),
             overlay: crate::overlay::OverlayState::new(),
             owner_delay_ms: AtomicU64::new(delay),

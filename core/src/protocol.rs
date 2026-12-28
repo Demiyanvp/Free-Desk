@@ -42,6 +42,10 @@ pub const MSG_PONG: u8 = 0x10;
 pub const MSG_SESSION_INFO: u8 = 0x11;
 pub const MSG_INPUT_TOGGLE: u8 = 0x12;
 pub const MSG_PUNCH: u8 = 0x13;
+/// Звук с компьютера (PCM 16 бит, каналы чередуются).
+pub const MSG_AUDIO_FRAME: u8 = 0x14;
+/// Клиент просит присылать/не присылать звук.
+pub const MSG_AUDIO_REQUEST: u8 = 0x15;
 
 /// Режим авторизации на стороне хоста.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +177,17 @@ pub enum Message {
     Punch {
         session_id: u64,
         kind: u8,
+    },
+    /// Кусок звука с компьютера: 16-битные отсчёты, каналы по очереди.
+    AudioFrame {
+        seq: u32,
+        sample_rate: u16,
+        channels: u8,
+        pcm: Vec<u8>,
+    },
+    /// Клиент включает или выключает приём звука.
+    AudioRequest {
+        want: bool,
     },
 }
 
@@ -440,6 +455,23 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             w.u64_le(*session_id);
             w.u8(*kind);
         }
+        Message::AudioFrame {
+            seq,
+            sample_rate,
+            channels,
+            pcm,
+        } => {
+            w.u8(MSG_AUDIO_FRAME);
+            w.u32_le(*seq);
+            w.u16_le(*sample_rate);
+            w.u8(*channels);
+            w.u32_le(pcm.len() as u32);
+            w.bytes(pcm);
+        }
+        Message::AudioRequest { want } => {
+            w.u8(MSG_AUDIO_REQUEST);
+            w.u8(if *want { 1 } else { 0 });
+        }
     }
     w.finish()
 }
@@ -567,6 +599,23 @@ pub fn decode(body: &[u8]) -> Result<Message, ProtocolError> {
             session_id: r.u64_le()?,
             kind: r.u8()?,
         }),
+        MSG_AUDIO_FRAME => {
+            let seq = r.u32_le()?;
+            let sample_rate = r.u16_le()?;
+            let channels = r.u8()?;
+            let len = r.u32_le()? as usize;
+            if len > MAX_FRAME_SIZE as usize {
+                return Err(ProtocolError::TooLarge(len as u32));
+            }
+            let pcm = r.bytes(len)?.to_vec();
+            Ok(Message::AudioFrame {
+                seq,
+                sample_rate,
+                channels,
+                pcm,
+            })
+        }
+        MSG_AUDIO_REQUEST => Ok(Message::AudioRequest { want: r.u8()? != 0 }),
         other => Err(ProtocolError::UnknownType(other)),
     }
 }
@@ -711,6 +760,13 @@ mod tests {
             session_id: 77,
             kind: 1,
         });
+        roundtrip(&Message::AudioFrame {
+            seq: 12,
+            sample_rate: 48_000,
+            channels: 2,
+            pcm: vec![0, 1, 2, 3, 250, 251],
+        });
+        roundtrip(&Message::AudioRequest { want: true });
     }
 
     #[test]

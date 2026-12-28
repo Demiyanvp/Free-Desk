@@ -48,6 +48,12 @@ object Native {
 
     external fun setClipboard(handle: Long, text: ByteArray)
 
+    /** Очередной кусок звука: [каналы][частота u16 LE][16-битные отсчёты] или null. */
+    external fun readAudio(handle: Long): ByteArray?
+
+    /** Включить или выключить приём звука с компьютера. */
+    external fun setAudio(handle: Long, want: Boolean)
+
     /** Включить (true) или выключить (false) управление с телефона: режим просмотра. */
     external fun setControl(handle: Long, want: Boolean)
 

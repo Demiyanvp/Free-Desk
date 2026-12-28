@@ -4,6 +4,9 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
@@ -50,10 +53,14 @@ class MainActivity : Activity(), ScreenView.Listener {
     private lateinit var fullscreenButton: Button
     private lateinit var warningButton: Button
     private lateinit var warningText: View
-    private lateinit var viewOnlyBox: CheckBox
-    private var viewOnly = false
+    private lateinit var controlBox: CheckBox
+    private lateinit var audioBox: CheckBox
+    private lateinit var soundButton: Button
     private var lastStatus = ""
     private var screenLabel = ""
+    private val audioRunning = AtomicBoolean(false)
+    private var audioThread: Thread? = null
+    private var soundOn = true
 
     private val ui = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
@@ -145,17 +152,39 @@ class MainActivity : Activity(), ScreenView.Listener {
         connectRow.addView(fullscreenButton, LinearLayout.LayoutParams(0, dp(48), 0.20f))
         connectPanel.addView(connectRow)
 
-        // Галочка «только просмотр» — управление не отправляется вообще.
-        viewOnlyBox = CheckBox(this)
-        viewOnlyBox.text = "Только просмотр (без управления)"
-        viewOnlyBox.textSize = 12f
-        viewOnlyBox.setTextColor(Color.WHITE)
-        viewOnlyBox.isChecked = prefs().getBoolean("view_only", false)
-        viewOnlyBox.setOnCheckedChangeListener { _, checked ->
-            viewOnly = checked
-            prefs().edit().putBoolean("view_only", checked).apply()
+        // Доступы на время подключения: управление и звук.
+        val accessRow = LinearLayout(this)
+        accessRow.orientation = LinearLayout.HORIZONTAL
+        controlBox = CheckBox(this)
+        controlBox.text = "Управление"
+        controlBox.textSize = 12f
+        controlBox.setTextColor(Color.WHITE)
+        controlBox.isChecked = prefs().getBoolean("want_control", true)
+        controlBox.setOnCheckedChangeListener { _, checked ->
+            prefs().edit().putBoolean("want_control", checked).apply()
         }
-        connectPanel.addView(viewOnlyBox)
+        accessRow.addView(controlBox)
+        audioBox = CheckBox(this)
+        audioBox.text = "Звук"
+        audioBox.textSize = 12f
+        audioBox.setTextColor(Color.WHITE)
+        audioBox.isChecked = prefs().getBoolean("want_audio", true)
+        audioBox.setOnCheckedChangeListener { _, checked ->
+            prefs().edit().putBoolean("want_audio", checked).apply()
+            if (handle != 0L) {
+                Native.setAudio(handle, checked)
+                soundOn = checked
+                soundButton.text = if (checked) "🔊 Звук" else "🔇 Звук"
+            }
+        }
+        accessRow.addView(audioBox)
+        connectPanel.addView(accessRow)
+        val accessHint = TextView(this)
+        accessHint.text =
+            "Без «Управления» сессия идёт в режиме просмотра, без «Звука» звук с ПК не слышно."
+        accessHint.textSize = 10f
+        accessHint.setTextColor(0xFF7F8A99.toInt())
+        connectPanel.addView(accessHint)
 
         // Строка 3: история подключений (последние адреса, до 8 штук).
         historyScroll = HorizontalScrollView(this)
@@ -297,6 +326,22 @@ class MainActivity : Activity(), ScreenView.Listener {
         clipboardButton.isAllCaps = false
         clipboardButton.setOnClickListener { sendClipboard() }
         bottom.addView(clipboardButton, LinearLayout.LayoutParams(0, dp(44), 1f))
+
+        soundButton = Button(this)
+        soundButton.text = "🔊 Звук"
+        soundButton.textSize = 11f
+        soundButton.isAllCaps = false
+        soundButton.setOnClickListener {
+            val h = handle
+            soundOn = !soundOn
+            soundButton.text = if (soundOn) "🔊 Звук" else "🔇 Звук"
+            audioBox.isChecked = soundOn
+            if (h != 0L) {
+                Native.setAudio(h, soundOn)
+                if (soundOn) startAudioLoop() else stopAudioLoop()
+            }
+        }
+        bottom.addView(soundButton, LinearLayout.LayoutParams(0, dp(44), 1f))
         root.addView(bottom)
 
         // Скрытое поле ввода — приёмник текста с экранной клавиатуры.
@@ -345,7 +390,8 @@ class MainActivity : Activity(), ScreenView.Listener {
         setContentView(root)
 
         // Восстанавливаем сохранённые состояния.
-        viewOnly = viewOnlyBox.isChecked
+        soundOn = audioBox.isChecked
+        soundButton.text = if (soundOn) "🔊 Звук" else "🔇 Звук"
         applyMode(ScreenView.Mode.TOUCH)
         setWarningHidden(prefs().getBoolean("warning_hidden", false))
         renderHistory()
@@ -534,6 +580,111 @@ class MainActivity : Activity(), ScreenView.Listener {
     }
 
     // ------------------------------------------------------------------
+    // Звук с компьютера
+    // ------------------------------------------------------------------
+
+    /** Забирает куски звука из ядра и проигрывает их через AudioTrack. */
+    private fun startAudioLoop() {
+        if (audioRunning.get()) return
+        audioRunning.set(true)
+        val thread = Thread {
+            var track: AudioTrack? = null
+            var rate = 0
+            var channels = 0
+            while (audioRunning.get()) {
+                val h = handle
+                if (h == 0L) {
+                    Thread.sleep(60)
+                    continue
+                }
+                val packet = try {
+                    Native.readAudio(h)
+                } catch (t: Throwable) {
+                    null
+                }
+                if (packet == null || packet.size < 4) {
+                    Thread.sleep(8)
+                    continue
+                }
+                val incomingChannels = packet[0].toInt() and 0xFF
+                val incomingRate =
+                    (packet[1].toInt() and 0xFF) or ((packet[2].toInt() and 0xFF) shl 8)
+                val pcm = packet.copyOfRange(3, packet.size)
+                if (track == null || rate != incomingRate || channels != incomingChannels) {
+                    try {
+                        track?.stop()
+                        track?.release()
+                    } catch (t: Throwable) {
+                        // старый трек уже освобождён
+                    }
+                    track = createTrack(incomingRate, incomingChannels)
+                    rate = incomingRate
+                    channels = incomingChannels
+                }
+                val current = track ?: continue
+                try {
+                    current.write(pcm, 0, pcm.size)
+                } catch (t: Throwable) {
+                    try {
+                        current.release()
+                    } catch (ignored: Throwable) {
+                        // ничего
+                    }
+                    track = null
+                }
+            }
+            try {
+                track?.stop()
+                track?.release()
+            } catch (t: Throwable) {
+                // уже освобождён
+            }
+        }
+        thread.isDaemon = true
+        audioThread = thread
+        thread.start()
+    }
+
+    private fun stopAudioLoop() {
+        audioRunning.set(false)
+        audioThread = null
+    }
+
+    private fun createTrack(sampleRate: Int, channels: Int): AudioTrack? {
+        return try {
+            val mask =
+                if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+            val minBuffer = AudioTrack.getMinBufferSize(
+                sampleRate,
+                mask,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBuffer <= 0) return null
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(mask)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuffer * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track.play()
+            track
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    // ------------------------------------------------------------------
     // История подключений
     // ------------------------------------------------------------------
 
@@ -670,7 +821,11 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         handle = newHandle
         connectButton.text = "Отключиться"
-        applyMode(if (viewOnly) ScreenView.Mode.VIEW else ScreenView.Mode.TOUCH)
+        soundOn = audioBox.isChecked
+        soundButton.text = if (soundOn) "🔊 Звук" else "🔇 Звук"
+        applyMode(if (controlBox.isChecked) ScreenView.Mode.TOUCH else ScreenView.Mode.VIEW)
+        Native.setAudio(newHandle, soundOn)
+        if (soundOn) startAudioLoop()
         status("Подключение…")
         prefs().edit().putString("last_target", target).apply()
         remember(target)
@@ -689,6 +844,7 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         running.set(false)
         frameThread = null
+        stopAudioLoop()
         connectButton.text = "Подключиться"
         screenLabel = ""
         status(reason)
