@@ -6,6 +6,14 @@
 
 use thiserror::Error;
 
+impl ProtocolError {
+    /// Сообщение неизвестного типа: его можно просто пропустить,
+    /// не разрывая соединение (нужно для совместимости версий).
+    pub fn is_ignorable(&self) -> bool {
+        matches!(self, ProtocolError::UnknownType(_))
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtocolError {
     #[error("неполный кадр: требуется {0} байт, доступно {1}")]
@@ -54,6 +62,22 @@ pub const MSG_FILE_CHUNK: u8 = 0x17;
 pub const MSG_FILE_END: u8 = 0x18;
 /// Передача файла отменена.
 pub const MSG_FILE_CANCEL: u8 = 0x19;
+/// Служебная комбинация, которую нельзя нажать обычными клавишами.
+pub const MSG_SPECIAL_KEY: u8 = 0x1a;
+/// Клавиша по физическому скан-коду (как на настоящей клавиатуре).
+pub const MSG_SCAN_KEY: u8 = 0x1b;
+
+/// Служебные комбинации для `SpecialKey.kind`.
+pub mod special_key {
+    /// Ctrl+Alt+Del (secure attention sequence).
+    pub const CTRL_ALT_DEL: u8 = 1;
+}
+
+/// Дополнительные признаки `ScanKey.flags`.
+pub mod scan_flags {
+    /// Расширенная клавиша (стрелки, Insert/Delete, правый Ctrl/Alt, Win).
+    pub const EXTENDED: u8 = 1;
+}
 
 /// Наибольший размер куска файла за одно сообщение.
 pub const MAX_FILE_CHUNK: usize = 64 * 1024;
@@ -219,6 +243,16 @@ pub enum Message {
     FileCancel {
         id: u32,
         reason: u8,
+    },
+    /// Служебная комбинация (см. `special_key`).
+    SpecialKey {
+        kind: u8,
+    },
+    /// Клавиша по физическому скан-коду: агент применит свою раскладку.
+    ScanKey {
+        scan_code: u16,
+        flags: u8,
+        down: bool,
     },
 }
 
@@ -524,6 +558,20 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             w.u32_le(*id);
             w.u8(*reason);
         }
+        Message::SpecialKey { kind } => {
+            w.u8(MSG_SPECIAL_KEY);
+            w.u8(*kind);
+        }
+        Message::ScanKey {
+            scan_code,
+            flags,
+            down,
+        } => {
+            w.u8(MSG_SCAN_KEY);
+            w.u16_le(*scan_code);
+            w.u8(*flags);
+            w.u8(if *down { 1 } else { 0 });
+        }
     }
     w.finish()
 }
@@ -683,6 +731,12 @@ pub fn decode(body: &[u8]) -> Result<Message, ProtocolError> {
             let data = r.bytes(len)?.to_vec();
             Ok(Message::FileChunk { id, data })
         }
+        MSG_SPECIAL_KEY => Ok(Message::SpecialKey { kind: r.u8()? }),
+        MSG_SCAN_KEY => Ok(Message::ScanKey {
+            scan_code: r.u16_le()?,
+            flags: r.u8()?,
+            down: r.u8()? != 0,
+        }),
         MSG_FILE_END => Ok(Message::FileEnd { id: r.u32_le()? }),
         MSG_FILE_CANCEL => Ok(Message::FileCancel {
             id: r.u32_le()?,
@@ -850,6 +904,14 @@ mod tests {
         });
         roundtrip(&Message::FileEnd { id: 3 });
         roundtrip(&Message::FileCancel { id: 3, reason: 1 });
+        roundtrip(&Message::SpecialKey {
+            kind: special_key::CTRL_ALT_DEL,
+        });
+        roundtrip(&Message::ScanKey {
+            scan_code: 0x1E,
+            flags: scan_flags::EXTENDED,
+            down: true,
+        });
     }
 
     #[test]

@@ -262,6 +262,7 @@ fn start(
                         break;
                     }
                     Ok(_) => {}
+                    Err(e) if e.is_ignorable() => continue,
                     Err(e) => {
                         set_error(format!("Соединение прервано: {e}"));
                         break;
@@ -493,6 +494,40 @@ pub extern "system" fn Java_ru_freodesk_mobile_Native_setClipboard<'local>(
     let text = byte_string(&mut env, &text);
     if let Some(s) = session_of(handle as i64) {
         let _ = s.input.try_send(Message::ClipboardText { text });
+    }
+}
+
+/// Отправить служебную комбинацию (1 — Ctrl+Alt+Del).
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_specialKey(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    kind: jint,
+) {
+    if let Some(session) = session_of(handle as i64) {
+        let _ = session.input.try_send(Message::SpecialKey {
+            kind: kind.clamp(0, 255) as u8,
+        });
+    }
+}
+
+/// Отправить клавишу по физическому скан-коду.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_scanKey(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    scan_code: jint,
+    flags: jint,
+    down: jboolean,
+) {
+    if let Some(session) = session_of(handle as i64) {
+        let _ = session.input.try_send(Message::ScanKey {
+            scan_code: scan_code.clamp(0, 65535) as u16,
+            flags: flags.clamp(0, 255) as u8,
+            down: down != 0,
+        });
     }
 }
 

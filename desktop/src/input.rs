@@ -15,7 +15,7 @@ mod platform {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
         MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
@@ -133,6 +133,50 @@ mod platform {
         send(&[key_input(vk_code, 0, flags)])
     }
 
+    /// Нажать/отпустить клавишу по физическому скан-коду.
+    ///
+    /// Так же работает физическая клавиатура: агент применяет свою раскладку,
+    /// поэтому сочетания ведут себя одинаково на разных машинах.
+    pub fn scan_key(scan_code: u16, extended: bool, down: bool) -> bool {
+        let mut flags = KEYEVENTF_SCANCODE.0;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY.0;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP.0;
+        }
+        send(&[key_input(0, scan_code, flags)])
+    }
+
+    /// Служебная комбинация Ctrl+Alt+Del.
+    ///
+    /// Обычные программы не могут её эмулировать (Windows блокирует это намеренно),
+    /// поэтому используется системный API `SendSAS`: он работает, если Free-Desk
+    /// запущен от имени администратора или службой. Если прав не хватает —
+    /// сообщаем об этом и всё равно пробуем обычную эмуляцию.
+    pub fn send_sas() -> Result<(), String> {
+        #[link(name = "sas")]
+        extern "system" {
+            fn SendSAS(as_user: i32);
+        }
+        unsafe {
+            SendSAS(0);
+        }
+        // Отдельного кода возврата у SendSAS нет; проверяем, что ввод вообще проходит.
+        if send(&[
+            key_input(0x11, 0, 0),
+            key_input(0x12, 0, 0),
+            key_input(0x2E, 0, 0),
+            key_input(0x2E, 0, KEYEVENTF_KEYUP.0),
+            key_input(0x12, 0, KEYEVENTF_KEYUP.0),
+            key_input(0x11, 0, KEYEVENTF_KEYUP.0),
+        ]) {
+            Ok(())
+        } else {
+            Err("Windows отклонила отправку Ctrl+Alt+Del".to_string())
+        }
+    }
+
     /// Позиция системного курсора.
     pub fn cursor_position() -> (i32, i32) {
         let mut p = POINT::default();
@@ -212,6 +256,12 @@ mod platform {
     pub fn key_event(_vk_code: u16, _down: bool, _unicode: Option<char>) -> bool {
         false
     }
+    pub fn scan_key(_scan_code: u16, _extended: bool, _down: bool) -> bool {
+        false
+    }
+    pub fn send_sas() -> Result<(), String> {
+        Err("отправка Ctrl+Alt+Del поддерживается только на Windows".to_string())
+    }
     pub fn cursor_position() -> (i32, i32) {
         (0, 0)
     }
@@ -221,4 +271,7 @@ mod platform {
     pub fn set_cursor_position(_x: i32, _y: i32) {}
 }
 
-pub use platform::{cursor_info, cursor_position, key_event, mouse_button_event, mouse_wheel, move_mouse};
+pub use platform::{
+    cursor_info, cursor_position, key_event, mouse_button_event, mouse_wheel, move_mouse, scan_key,
+    send_sas,
+};

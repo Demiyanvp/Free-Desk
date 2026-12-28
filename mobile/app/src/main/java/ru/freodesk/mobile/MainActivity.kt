@@ -336,6 +336,21 @@ class MainActivity : Activity(), ScreenView.Listener {
         addKeyButton(keys, "←", 0x25, false)
         addKeyButton(keys, "→", 0x27, false)
         addKeyButton(keys, "F5", 0x74, false)
+        val cadButton = Button(this)
+        cadButton.text = "Ctrl+Alt+Del"
+        cadButton.textSize = 12f
+        cadButton.isAllCaps = false
+        cadButton.setTextColor(Color.WHITE)
+        cadButton.setOnClickListener {
+            val h = handle
+            if (h == 0L) {
+                status("Нет подключения")
+            } else {
+                Native.specialKey(h, 1)
+                status("Отправлено Ctrl+Alt+Del")
+            }
+        }
+        keys.addView(cadButton, LinearLayout.LayoutParams(dp(120), dp(40)))
         scroll.addView(keys)
         root.addView(
             scroll,

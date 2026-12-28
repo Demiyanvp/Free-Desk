@@ -179,6 +179,7 @@ async fn run(
         }
         let msg = match reader.recv().await {
             Ok(m) => m,
+            Err(e) if e.is_ignorable() => continue,
             Err(e) => {
                 reason = format!("соединение прервано: {e}");
                 break;

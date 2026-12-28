@@ -635,6 +635,27 @@ impl App {
                     self.ctx.request_disconnect();
                 }
                 if busy {
+                    let allowed = !self.ctx.view_only.load(Ordering::SeqCst);
+                    let response = ui.add_enabled(
+                        allowed,
+                        egui::Button::new("Ctrl+Alt+Del").small(),
+                    );
+                    if response
+                        .on_hover_text(
+                            "Отправить защищённое сочетание на удалённый компьютер \
+                             (вход в систему, диспетчер задач, блокировка). Работает при праве \
+                             на управление; на удалённом ПК нужны права администратора или \
+                             запуск как служба.",
+                        )
+                        .clicked()
+                    {
+                        self.ctx.send_input(Message::SpecialKey {
+                            kind: freodesk_core::protocol::special_key::CTRL_ALT_DEL,
+                        });
+                        self.push_log("Отправлено Ctrl+Alt+Del".to_string());
+                    }
+                }
+                if busy {
                     // Режим можно переключать на ходу — прямо с этой стороны.
                     let viewing = self.ctx.view_only.load(Ordering::SeqCst);
                     let label = if viewing {

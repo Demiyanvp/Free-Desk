@@ -10,7 +10,7 @@ use crate::history;
 use crate::input;
 use crate::owner::OwnerMonitor;
 use freodesk_core::net::{ChannelReader, ChannelWriter, Transport};
-use freodesk_core::protocol::{AuthMode, Message};
+use freodesk_core::protocol::{scan_flags, special_key, AuthMode, Message};
 use freodesk_core::session::{self, ApprovalRequest};
 use freodesk_core::signaling::SignalingClient;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -830,6 +830,8 @@ async fn input_loop(
         }
         let msg = match reader.recv().await {
             Ok(m) => m,
+            // Неизвестное сообщение (более новая версия собеседника) — просто пропускаем.
+            Err(e) if e.is_ignorable() => continue,
             Err(e) => return format!("соединение прервано: {e}"),
         };
         let allowed = ctx.input_allowed.load(Ordering::SeqCst)
@@ -868,6 +870,31 @@ async fn input_loop(
             } => {
                 if allowed {
                     input::key_event(vk_code, down, unicode);
+                    guard.mark_inject(None);
+                    ctx.remote_active.store(true, Ordering::SeqCst);
+                }
+            }
+            Message::SpecialKey { kind } => {
+                if allowed {
+                    if kind == special_key::CTRL_ALT_DEL {
+                        match input::send_sas() {
+                            Ok(()) => ctx.log("Отправлено Ctrl+Alt+Del".to_string()),
+                            Err(e) => ctx.log(format!("Ctrl+Alt+Del: {e}")),
+                        }
+                    }
+                    guard.mark_inject(None);
+                    ctx.remote_active.store(true, Ordering::SeqCst);
+                } else {
+                    ctx.log("Ctrl+Alt+Del отклонено: ввод запрещён".to_string());
+                }
+            }
+            Message::ScanKey {
+                scan_code,
+                flags,
+                down,
+            } => {
+                if allowed {
+                    input::scan_key(scan_code, flags & scan_flags::EXTENDED != 0, down);
                     guard.mark_inject(None);
                     ctx.remote_active.store(true, Ordering::SeqCst);
                 }

@@ -48,6 +48,12 @@ object Native {
 
     external fun setClipboard(handle: Long, text: ByteArray)
 
+    /** Служебная комбинация: 1 — Ctrl+Alt+Del. */
+    external fun specialKey(handle: Long, kind: Int)
+
+    /** Клавиша по физическому скан-коду (раскладка применяется на компьютере). */
+    external fun scanKey(handle: Long, scanCode: Int, flags: Int, down: Boolean)
+
     /** Папка для принятых файлов (абсолютный путь в UTF-8). */
     external fun setFilesDir(dir: ByteArray)
 

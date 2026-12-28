@@ -1,6 +1,6 @@
 [package]
 name = "freodesk-mobile"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "Free-Desk: мобильное ядро (JNI-мост для Android)"
 
