@@ -82,7 +82,7 @@ impl App {
             secondary_down: false,
             last_modifiers: egui::Modifiers::NONE,
             show_viewer: true,
-            warning_collapsed: false,
+            warning_collapsed: cfg.warning_ack,
             cursor_pos: (0, 0),
             cursor_shape: 0,
         };
@@ -233,8 +233,13 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if ui.button("Понятно").clicked() {
                         self.warning_collapsed = true;
+                        if let Ok(mut g) = self.ctx.cfg.lock() {
+                            g.warning_ack = true;
+                        }
+                        self.ctx.save();
                         self.push_log(
-                            "Предупреждение скрыто до следующего запуска программы".to_string(),
+                            "Предупреждение скрыто. Вернуть его можно в разделе «Настройки»."
+                                .to_string(),
                         );
                     }
                 });
@@ -598,6 +603,30 @@ impl App {
         });
 
         ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Интерфейс").strong());
+            let mut show_warning = !self.warning_collapsed;
+            if ui
+                .checkbox(&mut show_warning, "Показывать предупреждение безопасности")
+                .changed()
+            {
+                self.warning_collapsed = !show_warning;
+                if let Ok(mut g) = self.ctx.cfg.lock() {
+                    g.warning_ack = self.warning_collapsed;
+                }
+                self.ctx.save();
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Плашка активной сессии — отдельное окно; она больше не висит поверх всех \
+                     программ, её можно перекрыть или свернуть.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("Применить и сохранить").clicked() {
                 self.apply_settings();
@@ -854,8 +883,7 @@ impl App {
                 .with_inner_size([440.0, 148.0])
                 .with_min_inner_size([380.0, 130.0])
                 .with_decorations(false)
-                .with_resizable(false)
-                .with_always_on_top(),
+                .with_resizable(false),
             |bar_ctx, _class| {
                 egui::CentralPanel::default()
                     .frame(

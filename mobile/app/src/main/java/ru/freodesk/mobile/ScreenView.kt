@@ -10,6 +10,8 @@ import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Отображение удалённого экрана и обработка касаний.
@@ -18,6 +20,9 @@ import kotlin.math.abs
  *  - режим прямого касания — палец указывает точку на экране;
  *  - режим тачпада — палец двигает курсор относительно (удобно на телефоне),
  *    короткое касание — левый клик, долгое — правый клик, два пальца — прокрутка.
+ *
+ * Положение курсора считается локально (предсказание), а не берётся из кадров:
+ * иначе задержка сети «дёргает» курсор туда-сюда.
  */
 class ScreenView(context: Context) : View(context) {
 
@@ -29,11 +34,22 @@ class ScreenView(context: Context) : View(context) {
 
     var listener: Listener? = null
 
+    /** true — тачпад, false — прямое касание. */
     var touchpadMode: Boolean = false
         set(value) {
             field = value
             invalidate()
         }
+
+    /** true — картинка растягивается на весь экран (с обрезкой краёв), false — вписывается целиком. */
+    var fillMode: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    /** Чувствительность тачпада (во сколько пикселей экрана превращается пиксель пальца). */
+    var sensitivity: Float = 1.6f
 
     private var frame: Bitmap? = null
     private var remoteW = 1920
@@ -65,19 +81,23 @@ class ScreenView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun updateCursor(x: Int, y: Int) {
-        cursorX = x.toFloat()
-        cursorY = y.toFloat()
-    }
-
     private fun contentRect(): RectF {
-        val bmp = frame ?: return RectF(0f, 0f, width.toFloat().coerceAtLeast(1f), height.toFloat().coerceAtLeast(1f))
-        val scale = minOf(width.toFloat() / bmp.width, height.toFloat() / bmp.height)
+        val vw = width.toFloat().coerceAtLeast(1f)
+        val vh = height.toFloat().coerceAtLeast(1f)
+        val bmp = frame ?: return RectF(0f, 0f, vw, vh)
+        val scale = if (fillMode) {
+            max(vw / bmp.width, vh / bmp.height)
+        } else {
+            min(vw / bmp.width, vh / bmp.height)
+        }
         val dw = bmp.width * scale
         val dh = bmp.height * scale
-        val left = (width - dw) / 2f
-        val top = (height - dh) / 2f
-        return RectF(left, top, left + dw, top + dh)
+        return RectF(
+            (vw - dw) / 2f,
+            (vh - dh) / 2f,
+            (vw + dw) / 2f,
+            (vh + dh) / 2f
+        )
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -87,7 +107,7 @@ class ScreenView(context: Context) : View(context) {
         val rect = contentRect()
         canvas.drawBitmap(bmp, null, rect, imagePaint)
 
-        // Курсор удалённого компьютера.
+        // Курсор удалённого компьютера (локальное предсказание).
         val cx = rect.left + cursorX / remoteW.toFloat() * rect.width()
         val cy = rect.top + cursorY / remoteH.toFloat() * rect.height()
         cursorPath.reset()
@@ -110,9 +130,10 @@ class ScreenView(context: Context) : View(context) {
     }
 
     private fun sendRelative(dx: Float, dy: Float, rect: RectF) {
+        if (dx == 0f && dy == 0f) return
         if (rect.width() <= 1f || rect.height() <= 1f) return
-        val kx = remoteW / rect.width() * 1.6f
-        val ky = remoteH / rect.height() * 1.6f
+        val kx = remoteW / rect.width() * sensitivity
+        val ky = remoteH / rect.height() * sensitivity
         cursorX = (cursorX + dx * kx).coerceIn(0f, (remoteW - 1).toFloat())
         cursorY = (cursorY + dy * ky).coerceIn(0f, (remoteH - 1).toFloat())
         listener?.onMove(cursorX.toInt(), cursorY.toInt())
@@ -163,12 +184,22 @@ class ScreenView(context: Context) : View(context) {
                     wheelFrom(y - scrollAnchorY)
                     scrollAnchorY = y
                 } else if (touchpadMode) {
-                    val dx = event.x - lastTouchX
-                    val dy = event.y - lastTouchY
+                    // Используем все промежуточные точки, чтобы движение было плавным.
+                    var px = lastTouchX
+                    var py = lastTouchY
+                    val history = event.historySize
+                    for (i in 0 until history) {
+                        val hx = event.getHistoricalX(0, i)
+                        val hy = event.getHistoricalY(0, i)
+                        moved += abs(hx - px) + abs(hy - py)
+                        sendRelative(hx - px, hy - py, rect)
+                        px = hx
+                        py = hy
+                    }
+                    moved += abs(event.x - px) + abs(event.y - py)
+                    sendRelative(event.x - px, event.y - py, rect)
                     lastTouchX = event.x
                     lastTouchY = event.y
-                    moved += abs(dx) + abs(dy)
-                    sendRelative(dx, dy, rect)
                 } else {
                     moved += abs(event.x - lastTouchX) + abs(event.y - lastTouchY)
                     lastTouchX = event.x
@@ -187,7 +218,7 @@ class ScreenView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> {
                 val elapsed = System.currentTimeMillis() - downAt
                 if (touchpadMode) {
-                    if (moved < 18f) {
+                    if (moved < 20f) {
                         if (elapsed >= 450) {
                             listener?.onButton(1, true)
                             listener?.onButton(1, false)

@@ -17,13 +17,14 @@ mod platform {
         SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-        MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+        MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorInfo, GetCursorPos, GetSystemMetrics, LoadCursorW, SetCursorPos, CURSORINFO,
         HCURSOR, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZENESW,
-        IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_SIZEALL, IDC_WAIT, SM_CXSCREEN, SM_CYSCREEN,
+        IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_SIZEALL, IDC_WAIT, SM_CXVIRTUALSCREEN,
+        SM_CXSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
     fn send(inputs: &[INPUT]) -> bool {
@@ -72,15 +73,29 @@ mod platform {
     }
 
     /// Переместить курсор в абсолютные координаты экрана.
+    ///
+    /// Координаты приходят в пикселях захваченного (основного) экрана, а SendInput
+    /// ждёт нормализованные значения по всему виртуальному рабочему столу —
+    /// поэтому учитываем смещение и размер виртуального экрана (мультимониторность, DPI).
     pub fn move_mouse(x: i32, y: i32) -> bool {
         let (sw, sh) = screen_size();
-        let nx = ((x.max(0).min(sw - 1) as i64 * 65535) / (sw as i64 - 1).max(1)) as i32;
-        let ny = ((y.max(0).min(sh - 1) as i64 * 65535) / (sh as i64 - 1).max(1)) as i32;
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN) as i64,
+                GetSystemMetrics(SM_YVIRTUALSCREEN) as i64,
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as i64,
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as i64,
+            )
+        };
+        let px = x.clamp(0, sw - 1) as i64;
+        let py = y.clamp(0, sh - 1) as i64;
+        let nx = ((px - vx) * 65535 / (vw - 1).max(1)) as i32;
+        let ny = ((py - vy) * 65535 / (vh - 1).max(1)) as i32;
         send(&[mouse_input(
             nx,
             ny,
             0,
-            MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0,
+            MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
         )])
     }
 
