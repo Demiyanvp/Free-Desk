@@ -2,6 +2,7 @@
 //! через сервер сигналинга, трансляция экрана, приём ввода и
 //! перехват управления владельцем.
 
+use crate::audio;
 use crate::capture::{self, Capture};
 use crate::ctx::{ApprovalRequestUi, Ctx, UiEvent};
 use crate::history;
@@ -423,6 +424,46 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         }
     });
 
+    // --- звук с компьютера ---
+    // Захват идёт всегда, пока жива сессия, а отправляется только если включено
+    // в настройках хоста и клиент не отказался от звука.
+    let audio_stop = Arc::new(AtomicBool::new(false));
+    // Пока клиент не попросил звук, ничего не отправляем.
+    let audio_on = Arc::new(AtomicBool::new(false));
+    let (audio_tx, mut audio_rx) = mpsc::channel::<audio::AudioChunk>(8);
+    audio::start_capture(audio_stop.clone(), audio_tx);
+    let ctx_audio = ctx.clone();
+    let writer_audio = writer.clone();
+    let audio_on_task = audio_on.clone();
+    let audio_task = tokio::spawn(async move {
+        let mut seq: u32 = 0;
+        let mut logged = false;
+        while let Some(chunk) = audio_rx.recv().await {
+            if ctx_audio.session_kill.load(Ordering::SeqCst) {
+                break;
+            }
+            if !audio_on_task.load(Ordering::SeqCst)
+                || !ctx_audio.audio_enabled.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+            if !logged {
+                logged = true;
+                ctx_audio.log("Звук с компьютера передаётся".to_string());
+            }
+            let msg = Message::AudioFrame {
+                seq,
+                sample_rate: chunk.sample_rate,
+                channels: chunk.channels,
+                pcm: chunk.pcm,
+            };
+            seq = seq.wrapping_add(1);
+            if writer_audio.lock().await.send(&msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
     // --- сторож перехвата управления владельцем и буфер обмена ---
     let guard = Arc::new(ControlGuard::new());
     // Клиент может сам отказаться от управления (режим просмотра на телефоне).
@@ -430,10 +471,20 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     let guard_task = tokio::spawn(owner_guard(ctx.clone(), writer.clone(), guard.clone()));
     let clip_task = tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()));
 
-    let reason = input_loop(&ctx, &mut reader, &writer, &guard, &client_control).await;
+    let reason = input_loop(
+        &ctx,
+        &mut reader,
+        &writer,
+        &guard,
+        &client_control,
+        &audio_on,
+    )
+    .await;
 
     ctx.session_kill.store(true, Ordering::SeqCst);
     stop_capture.store(true, Ordering::SeqCst);
+    audio_stop.store(true, Ordering::SeqCst);
+    audio_task.abort();
     video_task.abort();
     guard_task.abort();
     clip_task.abort();
@@ -683,6 +734,7 @@ async fn input_loop(
     writer: &Arc<Mutex<ChannelWriter>>,
     guard: &Arc<ControlGuard>,
     client_control: &Arc<AtomicBool>,
+    audio_on: &Arc<AtomicBool>,
 ) -> String {
     let mut reason = "соединение закрыто удалённой стороной".to_string();
     loop {
@@ -772,6 +824,23 @@ async fn input_loop(
                     ctx.emit(UiEvent::Control {
                         remote_active: !want && ctx.remote_active.load(Ordering::SeqCst),
                         input_allowed: ctx.input_allowed.load(Ordering::SeqCst),
+                    });
+                }
+            }
+            Message::AudioRequest { want } => {
+                let host_allows = ctx.audio_enabled.load(Ordering::SeqCst);
+                let now_on = want && host_allows;
+                audio_on.store(now_on, Ordering::SeqCst);
+                if want && !host_allows {
+                    ctx.log(
+                        "Клиент просит звук, но передача звука выключена в настройках"
+                            .to_string(),
+                    );
+                } else {
+                    ctx.log(if now_on {
+                        "Клиент включил приём звука".to_string()
+                    } else {
+                        "Клиент выключил приём звука".to_string()
                     });
                 }
             }

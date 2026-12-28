@@ -34,8 +34,10 @@ pub struct App {
     remote_fps: f32,
     connect_target: String,
     connect_pin: String,
-    /// Подключаться в режиме «только просмотр»: ввод не отправляется.
-    connect_view_only: bool,
+    /// Разрешить управление (мышь и клавиатура) при подключении.
+    connect_control: bool,
+    /// Принимать звук с удалённого компьютера.
+    connect_audio: bool,
     settings: Config,
     local_ip: String,
     primary_down: bool,
@@ -87,7 +89,8 @@ impl App {
             remote_fps: 0.0,
             connect_target,
             connect_pin: String::new(),
-            connect_view_only: false,
+            connect_control: true,
+            connect_audio: true,
             settings,
             local_ip: local_ip().unwrap_or_else(|| "—".to_string()),
             primary_down: false,
@@ -601,14 +604,16 @@ impl App {
                         .desired_width(160.0),
                 );
             });
-            ui.checkbox(
-                &mut self.connect_view_only,
-                "Только просмотр (не отправлять мышь и клавиатуру)",
-            );
+            ui.label(egui::RichText::new("Доступы в этой сессии:").small().weak());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.connect_control, "Управление");
+                ui.checkbox(&mut self.connect_audio, "Звук");
+            });
             ui.label(
                 egui::RichText::new(
-                    "Удобно, чтобы просто показать свой экран: движения мыши и клавиши на \
-                     удалённый компьютер не уходят.",
+                    "Без «Управления» сессия идёт в режиме просмотра: мышь и клавиатура на \
+                     удалённый компьютер не отправляются. Без «Звука» звук с него не \
+                     принимается. Хост со своей стороны тоже может выключить и то, и другое.",
                 )
                 .small()
                 .weak(),
@@ -723,7 +728,8 @@ impl App {
             self.ctx.clone(),
             target,
             pin,
-            self.connect_view_only,
+            self.connect_control,
+            self.connect_audio,
         );
     }
 
@@ -913,6 +919,29 @@ impl App {
 
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Звук").strong());
+            let mut sound = self.settings.audio_enabled;
+            if ui
+                .checkbox(&mut sound, "Передавать звук с этого компьютера")
+                .changed()
+            {
+                self.settings.audio_enabled = sound;
+                self.ctx.audio_enabled.store(sound, Ordering::SeqCst);
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Подключённый компьютер услышит звук, который играет на этом ПК \u{2014} музыка, \
+                     видео, уведомления. Клиент может выключить приём звука у себя: галочка \
+                     при подключении или кнопка звука на телефоне. Захват идёт через WASAPI \
+                     (loopback), качество — 16 бит, без перекодирования в тяжёлые форматы.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(egui::RichText::new("Доверенные устройства").strong());
             ui.label(
                 egui::RichText::new(
@@ -1034,6 +1063,9 @@ impl App {
         self.ctx
             .owner_delay_ms
             .store(self.settings.owner_return_delay_ms, Ordering::SeqCst);
+        self.ctx
+            .audio_enabled
+            .store(self.settings.audio_enabled, Ordering::SeqCst);
         self.ctx.save();
         if was_running {
             // Сначала закрывается старый приём (вместе со старым портом), затем открывается новый.

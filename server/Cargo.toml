@@ -1,6 +1,6 @@
 [package]
 name = "freodesk-server"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2021"
 description = "Free-Desk: лёгкий сервер сигналинга (rendezvous) и ретрансляции"
 

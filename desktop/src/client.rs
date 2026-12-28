@@ -16,14 +16,22 @@ pub fn connect(
     ctx: Arc<Ctx>,
     target: Target,
     pin: Option<String>,
-    view_only: bool,
+    control: bool,
+    audio: bool,
 ) {
     rt.spawn(async move {
-        run(ctx, target, pin, view_only).await;
+        run(ctx, target, pin, control, audio).await;
     });
 }
 
-async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>, view_only: bool) {
+async fn run(
+    ctx: Arc<Ctx>,
+    target: Target,
+    pin: Option<String>,
+    control: bool,
+    audio: bool,
+) {
+    let view_only = !control;
     let cfg = ctx.snapshot();
     let server = if cfg.server_configured() {
         Some(ServerAddr::new(
@@ -91,6 +99,19 @@ async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>, view_only: bool
             .await;
         ctx.log("Режим «только просмотр»: управление не отправляется".to_string());
     }
+    if audio {
+        let _ = writer
+            .lock()
+            .await
+            .send(&Message::AudioRequest { want: true })
+            .await;
+        ctx.log("Приём звука включён".to_string());
+    }
+    let playback = if audio {
+        Some(crate::audio::Playback::start())
+    } else {
+        None
+    };
 
     // Канал отправки ввода из интерфейса в сеть.
     let (in_tx, mut in_rx) = mpsc::channel::<Message>(512);
@@ -183,6 +204,20 @@ async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>, view_only: bool
                     *g = Some(frame.clone());
                 }
                 ctx.emit(UiEvent::Frame(frame));
+            }
+            Message::AudioFrame {
+                sample_rate,
+                channels,
+                pcm,
+                ..
+            } => {
+                if let Some(player) = playback.as_ref() {
+                    player.push(crate::audio::AudioChunk {
+                        sample_rate,
+                        channels,
+                        pcm,
+                    });
+                }
             }
             Message::ClipboardText { text } => {
                 if let Ok(mut cb) = arboard::Clipboard::new() {

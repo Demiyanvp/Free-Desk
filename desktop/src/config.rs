@@ -76,6 +76,9 @@ pub struct Config {
     /// Задержка возврата управления владельцу ПК, мс.
     #[serde(default = "default_return_delay")]
     pub owner_return_delay_ms: u64,
+    /// Передавать звук с этого компьютера подключённым клиентам.
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
     /// Разрешать удалённый ввод по умолчанию.
     #[serde(default = "default_true")]
     pub allow_input_by_default: bool,
@@ -117,6 +120,7 @@ impl Config {
             fps: default_fps(),
             quality: default_quality(),
             owner_return_delay_ms: default_return_delay(),
+            audio_enabled: true,
             allow_input_by_default: true,
             accept_lan: true,
             lan_discovery: true,
