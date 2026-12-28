@@ -34,7 +34,7 @@ jobs:
         run: |
           cargo test -p freodesk-core 2>&1 | Tee-Object -FilePath test-core.log
           if ($LASTEXITCODE -ne 0) {
-            python .github/scripts/report_errors.py test-core.log "Тесты ядра"
+            pwsh -NoProfile -File .github/scripts/report_errors.ps1 -Path test-core.log -Title "Тесты ядра"
             exit 1
           }
 
@@ -43,7 +43,7 @@ jobs:
         run: |
           cargo build --release -p freodesk-desktop 2>&1 | Tee-Object -FilePath build-desktop.log
           if ($LASTEXITCODE -ne 0) {
-            python .github/scripts/report_errors.py build-desktop.log "Сборка Windows-клиента"
+            pwsh -NoProfile -File .github/scripts/report_errors.ps1 -Path build-desktop.log -Title "Сборка Windows-клиента"
             exit 1
           }
 
@@ -52,7 +52,7 @@ jobs:
         run: |
           cargo build --release -p freodesk-server 2>&1 | Tee-Object -FilePath build-server.log
           if ($LASTEXITCODE -ne 0) {
-            python .github/scripts/report_errors.py build-server.log "Сборка сервера"
+            pwsh -NoProfile -File .github/scripts/report_errors.ps1 -Path build-server.log -Title "Сборка сервера"
             exit 1
           }
 
