@@ -210,10 +210,24 @@ mod tests {
     }
 
     #[test]
-    fn separate_sessions_stay_separate() {
+    fn later_session_replaces_old_row_of_same_device() {
         let mut entries = Vec::new();
         entries = merge(entries, entry(1_000, "подключено"));
-        entries = merge(entries, entry(1_000 + MERGE_WINDOW_MS + 1, "подключено"));
+        let later = 1_000 + MERGE_WINDOW_MS + 1;
+        entries = merge(entries, entry(later, "подключено"));
+        // Одна строка на устройство: свежая запись вытесняет прошлую с тем же итогом.
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].time_ms, later);
+        assert_eq!(entries[0].count, 1);
+    }
+
+    #[test]
+    fn different_devices_stay_separate() {
+        let mut entries = Vec::new();
+        entries = merge(entries, entry(1_000, "подключено"));
+        let mut other = entry(1_100, "подключено");
+        other.id = 111_222_333;
+        entries = merge(entries, other);
         assert_eq!(entries.len(), 2);
     }
 
