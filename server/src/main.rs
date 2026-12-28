@@ -10,6 +10,7 @@
 
 mod relay;
 mod signaling;
+mod sso;
 mod state;
 
 use std::sync::Arc;
@@ -44,6 +45,20 @@ async fn main() -> std::io::Result<()> {
     let bind = std::env::var("FREODESK_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
 
     let state = Arc::new(state::State::new());
+    // SSO (необязательно): настройки из server.json и переменных окружения.
+    let sso_cfg = sso::SsoConfig::load();
+    if sso_cfg.enabled {
+        println!(
+            " SSO включено: userinfo {}, токен {}",
+            sso_cfg.userinfo_url,
+            if sso_cfg.require {
+                "обязателен"
+            } else {
+                "необязателен"
+            }
+        );
+    }
+    let sso = Arc::new(sso::Sso::new(sso_cfg));
 
     let signal_listener = TcpListener::bind(format!("{bind}:{signal_port}")).await?;
     let relay_listener = TcpListener::bind(format!("{bind}:{relay_port}")).await?;
@@ -59,13 +74,15 @@ async fn main() -> std::io::Result<()> {
     tokio::spawn(signaling::cleanup_loop(state.clone()));
 
     let st_signal = state.clone();
+    let sso_signal = sso.clone();
     tokio::spawn(async move {
         loop {
             match signal_listener.accept().await {
                 Ok((stream, addr)) => {
                     let st = st_signal.clone();
+                    let sso = sso_signal.clone();
                     tokio::spawn(async move {
-                        signaling::handle_connection(stream, addr, st).await;
+                        signaling::handle_connection(stream, addr, st, sso).await;
                     });
                 }
                 Err(e) => {

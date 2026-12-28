@@ -1427,6 +1427,42 @@ impl App {
 
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("SSO (необязательно)").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Если сервер включает SSO, без токена он не зарегистрирует устройство. \
+                     Получите токен у провайдера (браузер, страница входа) и вставьте его сюда — \
+                     сервер сам проверит токен и определит роль. ID и PIN продолжают работать \
+                     как раньше: SSO ничего не заменяет, только добавляет проверку.",
+                )
+                .small()
+                .weak(),
+            );
+            let mut token = self.settings.sso_token.clone();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut token)
+                        .hint_text("access token провайдера SSO")
+                        .password(true)
+                        .desired_width(320.0),
+                )
+                .changed()
+            {
+                self.settings.sso_token = token.trim().to_string();
+                self.ctx.save();
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Токен хранится в freodesk.json рядом с программой. Берите короткоживущий \
+                     токен и удаляйте его из настроек после работы.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(egui::RichText::new("Устройства и условный доступ").strong());
             let registry = devices::snapshot();
             if registry.devices.is_empty() {

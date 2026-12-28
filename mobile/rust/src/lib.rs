@@ -171,7 +171,7 @@ fn start(
         };
         runtime.block_on(async move {
             let opened =
-                client::connect(&target, &server, our_id, name, pin, lan_port, &|_s| {}).await;
+                client::connect(&target, &server, our_id, name, pin, lan_port, &|_s| {}, None).await;
             let hs = match opened {
                 Ok(h) => h,
                 Err(e) => {

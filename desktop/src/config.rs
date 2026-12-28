@@ -94,6 +94,9 @@ pub struct Config {
     /// Передавать звук с этого компьютера подключённым клиентам.
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
+    /// Токен SSO (OpenID Connect), если сервер требует вход через провайдера.
+    #[serde(default)]
+    pub sso_token: String,
     /// Разрешить печать документов с этого ПК на принтер оператора.
     #[serde(default)]
     pub allow_print: bool,
@@ -158,6 +161,7 @@ impl Config {
             owner_return_delay_ms: default_return_delay(),
             intercept_hotkeys: false,
             audio_enabled: true,
+            sso_token: String::new(),
             allow_print: false,
             print_printer: String::new(),
             audit_enabled: true,

@@ -9,6 +9,7 @@
 //! * хост: `{"type":"reject","from":A}` → клиенту `{"type":"peer","ok":false}`
 //! * `{"type":"ping"}` → `{"type":"pong"}`
 
+use crate::sso::{Role, Sso};
 use crate::state::State;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -18,7 +19,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-pub async fn handle_connection(stream: TcpStream, peer_addr: SocketAddr, state: Arc<State>) {
+pub async fn handle_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    state: Arc<State>,
+    sso: Arc<Sso>,
+) {
     let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Value>(256);
@@ -72,6 +78,51 @@ pub async fn handle_connection(stream: TcpStream, peer_addr: SocketAddr, state: 
                     .and_then(|n| n.as_str())
                     .unwrap_or("unknown")
                     .to_string();
+                // SSO: токен приходит вместе с регистрацией (необязательное поле).
+                let token = v
+                    .get("sso")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                let mut role = Role::Viewer;
+                let mut sso_note = String::new();
+                if sso.cfg().enabled {
+                    match token.as_deref() {
+                        Some(token) => match sso.verify(token).await {
+                            Ok(user) => {
+                                role = user.role;
+                                state
+                                    .set_sso(id, user.sub.clone(), user.role.code().to_string())
+                                    .await;
+                                tracing::info!(
+                                    "SSO: {} ({}) — роль {}",
+                                    user.email,
+                                    user.sub,
+                                    user.role.code()
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!("SSO: токен отклонён: {e}");
+                                sso_note = e;
+                            }
+                        },
+                        None => {
+                            sso_note = "токен SSO не передан".to_string();
+                        }
+                    }
+                    if sso.required() && !sso_note.is_empty() {
+                        // SSO не заменяет PIN, но при require = true без токена
+                        // устройство не регистрируется вовсе.
+                        let _ = tx
+                            .send(json!({
+                                "type": "registered",
+                                "ok": false,
+                                "message": format!("требуется вход через SSO: {sso_note}")
+                            }))
+                            .await;
+                        continue;
+                    }
+                }
                 my_id = Some(id);
                 state.register(id, tx.clone(), peer_addr, nat).await;
                 tracing::info!("зарегистрирован ID {} с {}", id, peer_addr);
@@ -79,7 +130,10 @@ pub async fn handle_connection(stream: TcpStream, peer_addr: SocketAddr, state: 
                     .send(json!({
                         "type": "registered",
                         "ok": true,
-                        "observed": peer_addr.to_string()
+                        "observed": peer_addr.to_string(),
+                        "sso": sso.cfg().enabled,
+                        "role": role.code(),
+                        "sso_note": sso_note
                     }))
                     .await;
             }
@@ -94,12 +148,14 @@ pub async fn handle_connection(stream: TcpStream, peer_addr: SocketAddr, state: 
                 match state.get(target).await {
                     Some((host_tx, _, _)) => {
                         // Сообщаем хосту адрес, который сервер видит у клиента.
+                        let role = state.sso_role(from).await;
                         let delivered = host_tx
                             .send(json!({
                                 "type": "incoming",
                                 "from": from,
                                 "addr": peer_addr.to_string(),
-                                "nat": nat
+                                "nat": nat,
+                                "role": role
                             }))
                             .await
                             .is_ok();
@@ -131,9 +187,13 @@ pub async fn handle_connection(stream: TcpStream, peer_addr: SocketAddr, state: 
                     .unwrap_or("unknown")
                     .to_string();
                 if let Some((client_tx, _, _)) = state.get(from).await {
+                    let host_role = match my_id {
+                        Some(id) => state.sso_role(id).await,
+                        None => None,
+                    };
                     let _ = client_tx
                         .send(json!({
-                            "type":"peer","ok":true,"addr":addr,"nat":nat
+                            "type":"peer","ok":true,"addr":addr,"nat":nat,"role":host_role
                         }))
                         .await;
                 }

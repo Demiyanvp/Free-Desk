@@ -47,9 +47,17 @@ impl SignalingClient {
 
     /// Зарегистрироваться на сервере под своим ID.
     /// Ответ: `{"type":"registered","ok":true,"observed":"1.2.3.4:5678"}`.
-    pub async fn register(&mut self, id: u32, nat: &str) -> io::Result<Value> {
-        self.send_json(&json!({"type": "register", "id": id, "nat": nat}))
-            .await?;
+    ///
+    /// `sso` — токен OpenID Connect (необязательно): сервер проверит его у
+    /// провайдера и вернёт роль в ответе (`role`: `viewer` / `operator` / `admin`).
+    pub async fn register(&mut self, id: u32, nat: &str, sso: Option<&str>) -> io::Result<Value> {
+        let token = sso.map(|t| t.trim()).unwrap_or("");
+        let message = if token.is_empty() {
+            json!({"type": "register", "id": id, "nat": nat})
+        } else {
+            json!({"type": "register", "id": id, "nat": nat, "sso": token})
+        };
+        self.send_json(&message).await?;
         self.recv_json().await
     }
 

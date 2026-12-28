@@ -94,6 +94,8 @@ pub struct Ctx {
     pub peer_via: Mutex<String>,
     /// Компьютеры, найденные в локальной сети последним поиском.
     pub lan_peers: Mutex<Vec<freodesk_core::discovery::LanPeer>>,
+    /// Роль SSO, подтверждённая сервером: 0 — viewer, 1 — operator, 2 — admin.
+    pub sso_role: AtomicU8,
     /// Профиль прав, который этот компьютер даёт клиентам (сторона хоста).
     grant_kind: AtomicU8,
     grant_bits: AtomicU16,
@@ -131,6 +133,7 @@ impl Ctx {
             peer_name: Mutex::new(String::new()),
             peer_via: Mutex::new(String::new()),
             lan_peers: Mutex::new(Vec::new()),
+            sso_role: AtomicU8::new(2),
             grant_kind: AtomicU8::new(grant.kind.to_u8()),
             grant_bits: AtomicU16::new(grant.permissions.bits()),
             remote_kind: AtomicU8::new(ProfileKind::Full.to_u8()),

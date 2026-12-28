@@ -56,6 +56,15 @@ async fn run(
     let on_status = move |s: &str| status_ctx.status(s);
     let client_name = format!("{} ({})", crate::host::host_name(), cfg.id);
 
+    // Токен SSO (если вставлен в настройках): сервер проверит его и вернёт роль.
+    let sso_token = {
+        let token = cfg.sso_token.trim().to_string();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token)
+        }
+    };
     let hs = match freodesk_core::client::connect(
         &target,
         &server,
@@ -64,6 +73,7 @@ async fn run(
         pin,
         cfg.lan_port,
         &on_status,
+        sso_token.as_deref(),
     )
     .await
     {

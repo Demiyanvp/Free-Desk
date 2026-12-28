@@ -266,6 +266,19 @@ async fn signaling_session(
                 .unwrap_or("неизвестная причина")
         ));
     }
+    if let Some(role) = reg.get("role").and_then(|r| r.as_str()) {
+        if sso_token.is_some() {
+            ctx.log(format!("SSO: сервер подтвердил вход, роль {role}"));
+            ctx.sso_role.store(
+                match role {
+                    "admin" => 2,
+                    "operator" => 1,
+                    _ => 0,
+                },
+                Ordering::SeqCst,
+            );
+        }
+    }
     ctx.log(format!(
         "Готов к подключениям по ID {} через сервер {}",
         freodesk_core::id::format_id(cfg.id),
@@ -544,6 +557,13 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     let mut profile: PermissionProfile = ctx.grant();
     if let Some(limited) = conditional_profile {
         profile.restrict(limited.permissions);
+    }
+    // Роль SSO «viewer» на этом ПК: управлять другими ему нельзя.
+    if ctx.sso_role.load(Ordering::SeqCst) == 0 && !cfg.sso_token.trim().is_empty() {
+        profile.restrict(freodesk_core::permissions::PermissionSet::from_bits(
+            freodesk_core::permissions::PermissionSet::VIEW_SCREEN,
+        ));
+        ctx.log("SSO: роль viewer — сессия только в режиме просмотра".to_string());
     }
     {
         let _ = writer

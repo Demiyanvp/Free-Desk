@@ -60,6 +60,7 @@ pub async fn connect(
     pin: Option<String>,
     default_lan_port: u16,
     on_status: &(dyn Fn(&str) + Send + Sync),
+    sso_token: Option<&str>,
 ) -> Result<HandshakeResult, String> {
     match target {
         Target::Lan(addr) => {
@@ -85,7 +86,7 @@ pub async fn connect(
                 }
             };
             on_status("Запрос через сервер…");
-            let transport = negotiate(srv, *host_id, on_status).await?;
+            let transport = negotiate_sso(srv, *host_id, on_status, sso_token).await?;
             on_status("Рукопожатие и проверка доступа…");
             session::client_handshake(transport, client_id, client_name, pin)
                 .await
@@ -251,6 +252,16 @@ pub async fn negotiate(
     host_id: u32,
     on_status: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Transport, String> {
+    negotiate_sso(server, host_id, on_status, None).await
+}
+
+/// То же, но с токеном SSO: сервер проверит его и вернёт роль.
+pub async fn negotiate_sso(
+    server: &ServerAddr,
+    host_id: u32,
+    on_status: &(dyn Fn(&str) + Send + Sync),
+    sso_token: Option<&str>,
+) -> Result<Transport, String> {
     let mut client = SignalingClient::connect(&server.signal())
         .await
         .map_err(|e| format!("Сервер {} недоступен: {e}", server.signal()))?;
@@ -259,11 +270,20 @@ pub async fn negotiate(
     // с собственной регистрацией этого компьютера как хоста.
     let ephemeral = 100_000_000u32 + (crate::crypto::random_nonce() as u32 % 900_000_000);
     let reg = client
-        .register(ephemeral, "tcp")
+        .register(ephemeral, "tcp", sso_token)
         .await
         .map_err(|e| format!("Ошибка регистрации на сервере: {e}"))?;
     if reg.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return Err("Сервер отклонил регистрацию клиента".to_string());
+        let note = reg
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Сервер отклонил регистрацию клиента");
+        return Err(note.to_string());
+    }
+    if let Some(role) = reg.get("role").and_then(|r| r.as_str()) {
+        if sso_token.is_some() {
+            on_status(&format!("SSO: роль {role}"));
+        }
     }
 
     let resp = client
