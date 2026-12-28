@@ -69,6 +69,9 @@ pub struct Config {
     /// Принимать прямые подключения по локальной сети без сервера.
     #[serde(default = "default_true")]
     pub accept_lan: bool,
+    /// Сообщать о себе в локальной сети (поиск компьютеров, UDP 21118).
+    #[serde(default = "default_true")]
+    pub lan_discovery: bool,
     /// Последний использованный ID/адрес для подключения.
     #[serde(default)]
     pub last_target: String,
@@ -97,6 +100,7 @@ impl Config {
             owner_return_delay_ms: default_return_delay(),
             allow_input_by_default: true,
             accept_lan: true,
+            lan_discovery: true,
             last_target: String::new(),
             warning_ack: false,
         }

@@ -457,10 +457,35 @@ impl App {
                 if !busy && ui.button("Проверить адрес").clicked() {
                     self.check_target();
                 }
+                if !busy && ui.button("Найти в сети").clicked() {
+                    self.scan_lan();
+                }
                 if !self.status.is_empty() {
                     ui.label(egui::RichText::new(self.status.clone()).color(egui::Color32::from_rgb(120, 200, 255)));
                 }
             });
+
+            let peers: Vec<freodesk_core::discovery::LanPeer> = self
+                .ctx
+                .lan_peers
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if !peers.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Найдены в локальной сети:").strong());
+                for peer in peers {
+                    let label = format!(
+                        "{} — ID {} ({})",
+                        peer.name,
+                        id::format_id(peer.id),
+                        peer.target()
+                    );
+                    if ui.button(label).clicked() {
+                        self.connect_target = peer.target();
+                    }
+                }
+            }
         });
 
         ui.add_space(8.0);
@@ -512,6 +537,46 @@ impl App {
         client::connect(&self.rt, self.ctx.clone(), target, pin);
     }
 
+    /// Найти компьютеры Free-Desk в локальной сети.
+    fn scan_lan(&mut self) {
+        let ctx = self.ctx.clone();
+        if let Ok(mut g) = ctx.lan_peers.lock() {
+            g.clear();
+        }
+        self.push_log("Ищу компьютеры Free-Desk в локальной сети (4 секунды)…");
+        self.status = "Поиск…".to_string();
+        self.rt.spawn(async move {
+            match freodesk_core::discovery::scan(std::time::Duration::from_secs(4)).await {
+                Ok(peers) => {
+                    if peers.is_empty() {
+                        ctx.log(
+                            "В локальной сети Free-Desk не найден. Проверьте, что на том \
+                             компьютере запущен Free-Desk с включённым приёмом подключений \
+                             и поиском в сети (Настройки → Сеть), что оба устройства в одной \
+                             сети и брандмауэр не блокирует UDP 21118.",
+                        );
+                    } else {
+                        for peer in &peers {
+                            ctx.log(format!(
+                                "Найден компьютер: {} — ID {} ({})",
+                                peer.name,
+                                freodesk_core::id::format_id(peer.id),
+                                peer.target()
+                            ));
+                        }
+                    }
+                    if let Ok(mut g) = ctx.lan_peers.lock() {
+                        *g = peers;
+                    }
+                }
+                Err(e) => ctx.error(format!(
+                    "Поиск в локальной сети не удался: {e}. Закройте другие копии Free-Desk и повторите."
+                )),
+            }
+            ctx.status("");
+        });
+    }
+
     /// Проверить, отвечает ли компьютер по указанному адресу (без входа в сеанс).
     fn check_target(&mut self) {
         let text = self.connect_target.trim().to_string();
@@ -526,6 +591,15 @@ impl App {
                     .to_string(),
             );
             return;
+        }
+        if let (Some(ours), Some(theirs)) = (subnet(&self.local_ip), subnet(&text)) {
+            if ours != theirs {
+                self.push_log(format!(
+                    "⚠ Адрес {text} в другой подсети, чем этот компьютер ({}). \
+                     Скорее всего, компьютер в другой сети или IP введён неверно.",
+                    self.local_ip
+                ));
+            }
         }
         let port = self.ctx.snapshot().lan_port;
         let ctx = self.ctx.clone();
@@ -589,7 +663,23 @@ impl App {
                 if ui.checkbox(&mut accept, "Принимать подключения в локальной сети").changed() {
                     self.settings.accept_lan = accept;
                 }
+                let mut discover = self.settings.lan_discovery;
+                if ui
+                    .checkbox(&mut discover, "Быть видимым для поиска в сети")
+                    .changed()
+                {
+                    self.settings.lan_discovery = discover;
+                }
             });
+            ui.label(
+                egui::RichText::new(
+                    "Поиск избавляет от ручного ввода IP-адресов: другие компьютеры с Free-Desk \
+                     находят этот компьютер кнопкой «Найти в сети» (UDP 21118). Передаются только \
+                     ID, имя и порт — без PIN и содержимого экрана.",
+                )
+                .small()
+                .weak(),
+            );
         });
 
         ui.add_space(8.0);
@@ -1221,6 +1311,17 @@ fn gen_pin() -> String {
     let mut rng = rand::thread_rng();
     let pin: u32 = rng.gen_range(100_000..1_000_000);
     pin.to_string()
+}
+
+/// Первые три октета IPv4 — так сравниваем подсети («192.168.1.x»).
+fn subnet(addr: &str) -> Option<(u8, u8, u8)> {
+    let ip = addr.split(':').next()?.trim();
+    let mut parts = ip.split('.');
+    let a = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    let c = parts.next()?.parse::<u8>().ok()?;
+    parts.next()?.parse::<u8>().ok()?;
+    Some((a, b, c))
 }
 
 fn local_ip() -> Option<String> {

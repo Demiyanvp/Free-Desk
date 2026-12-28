@@ -40,6 +40,9 @@ pub fn start(rt: &tokio::runtime::Runtime, ctx: Arc<Ctx>) {
 
     if cfg.accept_lan {
         rt.spawn(lan_listener(ctx.clone(), cfg.clone()));
+        if cfg.lan_discovery {
+            rt.spawn(discovery_announce(ctx.clone(), cfg.clone()));
+        }
     }
     if cfg.server_configured() {
         rt.spawn(signaling_loop(ctx.clone(), cfg));
@@ -99,6 +102,37 @@ async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config) {
             }
             Err(_) => {}
         }
+    }
+}
+
+/// Сообщать о себе в локальной сети: раз в 3 секунды широковещательный UDP-пакет
+/// с ID, именем и портом. Клиент на другом компьютере находит нас по кнопке
+/// «Найти в сети» и не требует вводить IP-адрес вручную.
+async fn discovery_announce(ctx: Arc<Ctx>, cfg: crate::config::Config) {
+    let socket = match tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await {
+        Ok(s) => s,
+        Err(e) => {
+            ctx.log(format!("Поиск в локальной сети недоступен: {e}"));
+            return;
+        }
+    };
+    if socket.set_broadcast(true).is_err() {
+        ctx.log("Поиск в локальной сети недоступен: широковещательная отправка запрещена.");
+        return;
+    }
+    let payload = freodesk_core::discovery::payload(cfg.id, &host_name(), cfg.lan_port);
+    let target = std::net::SocketAddr::from(([255, 255, 255, 255], freodesk_core::discovery::DISCOVERY_PORT));
+    ctx.log(format!(
+        "Поиск в локальной сети включён: другие компьютеры могут найти нас по ID {} (UDP {}).",
+        freodesk_core::id::format_id(cfg.id),
+        freodesk_core::discovery::DISCOVERY_PORT
+    ));
+    loop {
+        if ctx.host_cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let _ = socket.send_to(payload.as_bytes(), target).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 

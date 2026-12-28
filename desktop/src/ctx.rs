@@ -73,6 +73,8 @@ pub struct Ctx {
     pub peer_name: Mutex<String>,
     /// Способ подключения (LAN / сервер / ретрансляция).
     pub peer_via: Mutex<String>,
+    /// Компьютеры, найденные в локальной сети последним поиском.
+    pub lan_peers: Mutex<Vec<freodesk_core::discovery::LanPeer>>,
 }
 
 impl Ctx {
@@ -95,6 +97,7 @@ impl Ctx {
             last_frame: Mutex::new(None),
             peer_name: Mutex::new(String::new()),
             peer_via: Mutex::new(String::new()),
+            lan_peers: Mutex::new(Vec::new()),
         })
     }
 
