@@ -24,6 +24,13 @@ pub enum SessionError {
     Unexpected(String),
 }
 
+impl SessionError {
+    /// Ошибку можно не считать сбоем: собеседник прислал кадр неизвестного типа.
+    pub fn is_ignorable(&self) -> bool {
+        matches!(self, Self::Protocol(e) if e.is_ignorable())
+    }
+}
+
 /// Запрос на подтверждение подключения, показываемый владельцу ПК.
 pub struct ApprovalRequest {
     pub client_name: String,
