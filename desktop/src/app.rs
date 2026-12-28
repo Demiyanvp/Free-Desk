@@ -553,7 +553,26 @@ impl App {
                 );
                 return;
             }
-            let entries: Vec<history::Entry> = self.history.iter().take(8).cloned().collect();
+            // Схлопываем по устройству: одна строка на устройство, с числом подключений.
+            let entries: Vec<history::Entry> = {
+                let mut rows: Vec<history::Entry> = Vec::new();
+                for entry in self.history.iter() {
+                    match rows.iter_mut().find(|row| row.id == entry.id && row.id >= 100_000_000)
+                    {
+                        Some(row) => {
+                            // Время и адрес — самые свежие (история отсортирована по времени).
+                            row.time_ms = entry.time_ms;
+                            row.addr = entry.addr.clone();
+                            row.via = entry.via.clone();
+                            row.result = entry.result.clone();
+                            row.trusted = entry.trusted;
+                            row.count = row.count.saturating_add(entry.count.max(1));
+                        }
+                        None => rows.push(entry.clone()),
+                    }
+                }
+                rows.into_iter().take(8).collect()
+            };
             let trusted_list = self.ctx.snapshot().trusted;
             let mut to_trust: Option<(u32, String)> = None;
             let mut to_untrust: Option<u32> = None;
@@ -566,6 +585,13 @@ impl App {
                     }
                     if !entry.via.is_empty() {
                         ui.label(egui::RichText::new(format!("· {}", entry.via)).small().weak());
+                    }
+                    if entry.count > 1 {
+                        ui.label(
+                            egui::RichText::new(format!("×{}", entry.count))
+                                .small()
+                                .weak(),
+                        );
                     }
                     if !entry.result.is_empty() {
                         let color = if entry.result.starts_with("подключено") {
@@ -829,6 +855,11 @@ impl App {
                             .clicked()
                         {
                             files::start_send(self.ctx.clone(), self.file_path.clone());
+                        }
+                        if ui.button("Выбрать файл…").clicked() {
+                            if let Some(path) = rfd_like_pick() {
+                                self.file_path = path;
+                            }
                         }
                         if ui.button("Открыть папку").clicked() {
                             files::open_download_dir(&self.ctx);
@@ -2048,6 +2079,101 @@ impl App {
         }
     }
 
+    /// Панель сессии на стороне владельца ПК: что происходит, кому отправить файл.
+    fn draw_host_session(&mut self, ui: &mut egui::Ui) {
+        let allowed = self.ctx.input_allowed.load(Ordering::SeqCst);
+        let remote = self.ctx.remote_active.load(Ordering::SeqCst);
+        ui.horizontal(|ui| {
+            let text = if !allowed {
+                "Ввод с удалённого устройства заблокирован"
+            } else if remote {
+                "Удалённое устройство управляет этим компьютером"
+            } else {
+                "Удалённое устройство смотрит экран"
+            };
+            let color = if !allowed {
+                egui::Color32::from_rgb(230, 160, 120)
+            } else {
+                egui::Color32::from_rgb(120, 200, 140)
+            };
+            ui.label(egui::RichText::new(text).color(color).strong());
+            if ui
+                .button(if allowed {
+                    "Заблокировать ввод"
+                } else {
+                    "Разрешить ввод"
+                })
+                .clicked()
+            {
+                let now = !allowed;
+                self.ctx.input_allowed.store(now, Ordering::SeqCst);
+                self.ctx.send_input(Message::InputToggle { allowed: now });
+                self.push_log(if now {
+                    "Ввод с удалённого устройства разрешён".to_string()
+                } else {
+                    "Ввод с удалённого устройства заблокирован".to_string()
+                });
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "Пошевелите своей мышью или нажмите клавишу, чтобы мгновенно вернуть управление себе.",
+            )
+            .small()
+            .weak(),
+        );
+
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Отправить файл на устройство").strong().size(15.0));
+            ui.label(
+                egui::RichText::new(
+                    "Файл придёт на подключённое устройство: на телефоне он появится по кнопке \
+                     «Принятые» на экране подключения, на втором ПК — в «Загрузки\\Free-Desk».",
+                )
+                .small()
+                .weak(),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Путь к файлу:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.file_path)
+                        .hint_text("C:\\Users\\Имя\\Документы\\отчёт.pdf")
+                        .desired_width(300.0),
+                );
+                let can_send = !self.ctx.view_only.load(Ordering::SeqCst)
+                    && self.ctx.remote_allows(freodesk_core::permissions::PermissionSet::FILE_TRANSFER);
+                if ui
+                    .add_enabled(can_send, egui::Button::new("Отправить"))
+                    .on_disabled_hover_text("Удалённое устройство не разрешает передачу файлов")
+                    .clicked()
+                {
+                    files::start_send(self.ctx.clone(), self.file_path.clone());
+                }
+                if ui.button("Выбрать файл…").clicked() {
+                    if let Some(path) = rfd_like_pick() {
+                        self.file_path = path;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Открыть папку принятых файлов").clicked() {
+                    files::open_download_dir(&self.ctx);
+                }
+                let received = files::received_files();
+                ui.label(
+                    egui::RichText::new(format!("Принято файлов: {}", received.len()))
+                        .small()
+                        .weak(),
+                );
+            });
+            let received = files::received_files();
+            for (name, size) in received.iter().take(4) {
+                ui.label(egui::RichText::new(format!("• {name} — {}", files::human_size(*size))).small());
+            }
+        });
+    }
+
     /// Передать нажатия модификаторов (Ctrl, Alt, Shift, Win).
     fn sync_modifiers(&mut self, ui: &egui::Ui) {
         let m = ui.input(|i| i.modifiers);
@@ -2322,15 +2448,7 @@ impl eframe::App for App {
                         self.show_viewer = true;
                     }
                 } else {
-                    ui.label("Удалённый пользователь видит ваш экран.");
-                    ui.label(
-                        egui::RichText::new(
-                            "Пошевелите своей мышью или нажмите клавишу, чтобы мгновенно \
-                             вернуть управление себе.",
-                        )
-                        .small()
-                        .weak(),
-                    );
+                    self.draw_host_session(ui);
                 }
             });
         } else {
@@ -2442,6 +2560,34 @@ fn local_ip() -> Option<String> {
 }
 
 /// Форма курсора удалённого ПК -> значок курсора в интерфейсе.
+/// Файловый диалог Windows без сторонних библиотек: PowerShell + OpenFileDialog.
+fn rfd_like_pick() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Title = 'Выберите файл для отправки'; \
+            if ($d.ShowDialog() -eq 'OK') { $d.FileName }";
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn cursor_icon(shape: u8) -> egui::CursorIcon {
     use freodesk_core::protocol::cursor_shape as cs;
     match shape {
