@@ -61,38 +61,158 @@ pub async fn connect(
     default_lan_port: u16,
     on_status: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<HandshakeResult, String> {
-    let transport = match target {
+    match target {
         Target::Lan(addr) => {
-            on_status(&format!("Прямое подключение к {addr}…"));
-            connect_direct(addr, default_lan_port).await?
+            connect_lan(
+                addr,
+                default_lan_port,
+                client_id,
+                client_name,
+                pin,
+                on_status,
+            )
+            .await
         }
         Target::ById(host_id) => {
             let srv = match server.as_ref() {
                 Some(s) if s.is_configured() => s,
-                _ => return Err(
-                    "Для подключения по ID укажите адрес своего сервера сигналинга в настройках. \
-                     В локальной сети подключайтесь по IP-адресу — это работает без сервера."
-                        .to_string(),
-                ),
+                _ => {
+                    return Err(
+                        "Для подключения по ID укажите адрес своего сервера сигналинга в настройках. \
+                         В локальной сети подключайтесь по IP-адресу — это работает без сервера."
+                            .to_string(),
+                    )
+                }
             };
             on_status("Запрос через сервер…");
-            negotiate(srv, *host_id, on_status).await?
+            let transport = negotiate(srv, *host_id, on_status).await?;
+            on_status("Рукопожатие и проверка доступа…");
+            session::client_handshake(transport, client_id, client_name, pin)
+                .await
+                .map_err(|e| explain(e, &format!("сервер {}", srv.signal())))
         }
-    };
-    on_status("Рукопожатие и проверка доступа…");
-    session::client_handshake(transport, client_id, client_name, pin)
+    }
+}
+
+/// Прямое подключение по IP с несколькими попытками.
+///
+/// Windows и антивирусы иногда рвут первое соединение «на ровном месте»,
+/// поэтому обрыв на этапе рукопожатия повторяем — обычно вторая попытка проходит.
+async fn connect_lan(
+    addr: &str,
+    default_lan_port: u16,
+    client_id: u32,
+    client_name: String,
+    pin: Option<String>,
+    on_status: &(dyn Fn(&str) + Send + Sync),
+) -> Result<HandshakeResult, String> {
+    const ATTEMPTS: u32 = 3;
+    let mut last = String::new();
+    for attempt in 1..=ATTEMPTS {
+        on_status(&format!(
+            "Прямое подключение к {addr} (попытка {attempt} из {ATTEMPTS})…"
+        ));
+        let transport = connect_direct(addr, default_lan_port).await?;
+        on_status("Рукопожатие и проверка доступа…");
+        match session::client_handshake(
+            transport,
+            client_id,
+            client_name.clone(),
+            pin.clone(),
+        )
         .await
-        .map_err(|e| format!("{e}"))
+        {
+            Ok(hs) => return Ok(hs),
+            Err(e) => {
+                let retryable = matches!(&e, session::SessionError::Io(io) if is_broken(&io.kind()));
+                last = explain(e, addr);
+                if !retryable || attempt == ATTEMPTS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Обрыв, который имеет смысл повторить.
+fn is_broken(kind: &std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        kind,
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    )
+}
+
+/// Понятное объяснение сетевой ошибки вместо технического «early eof».
+fn explain(e: session::SessionError, target: &str) -> String {
+    use std::io::ErrorKind;
+    match e {
+        session::SessionError::Io(ref io) => match io.kind() {
+            ErrorKind::UnexpectedEof => format!(
+                "{target} принял подключение, но сразу закрыл его, так и не начав сеанс.\n\
+                 Что проверить на том компьютере:\n\
+                 • Free-Desk запущен и вкладка «Главная» показывает «Готов к подключениям» \
+                 (кнопка «Остановить приём подключений» не нажата);\n\
+                 • в его журнале есть строка «Прямые подключения по локальной сети: порт …»; \
+                 если её нет — порт занят другой программой или второй копией Free-Desk;\n\
+                 • на обеих сторонах одна и та же версия Free-Desk;\n\
+                 • введён IP-адрес именно того компьютера, а не роутера.\
+                 Если соединение дошло до адресата, там в журнале появится строка \
+                 «Входящее подключение с …»."
+            ),
+            ErrorKind::ConnectionReset => format!(
+                "{target} сбросил соединение. Проверьте, что компьютер доступен по сети \
+                 (ping {target}) и что брандмауэр Windows не блокирует порт."
+            ),
+            ErrorKind::ConnectionRefused => format!(
+                "{target} отклонил подключение: на этом порту никто не слушает. \
+                 Запущен ли там Free-Desk и открыт ли порт 21115 в брандмауэре Windows?"
+            ),
+            ErrorKind::TimedOut => format!(
+                "{target} не ответил вовремя: компьютер выключен, недоступен по сети \
+                 или блокирует подключение."
+            ),
+            _ => format!("Ошибка сети при подключении к {target}: {io}"),
+        },
+        other => format!("{other}"),
+    }
+}
+
+/// Быстрая проверка доступности адреса (кнопка «Проверить адрес»).
+pub async fn check_port(addr: &str, default_port: u16) -> String {
+    let full = with_port(addr, default_port);
+    match tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&full)).await {
+        Ok(Ok(_)) => format!(
+            "Порт {full} открыт, компьютер отвечает. Если сеанс всё равно не начинается — \
+             на той стороне выключен приём подключений, порт занят другой программой \
+             или версии Free-Desk различаются."
+        ),
+        Ok(Err(e)) => format!(
+            "Порт {full} закрыт: подключение отклонено ({e}). Free-Desk на том компьютере \
+             не запущен или брандмауэр блокирует порт."
+        ),
+        Err(_) => format!(
+            "Порт {full} не отвечает за 4 секунды: компьютер выключен, не в сети \
+             или трафик блокируется."
+        ),
+    }
+}
+
+/// Добавить порт по умолчанию, если адрес указан без него.
+fn with_port(addr: &str, default_port: u16) -> String {
+    let a = addr.trim();
+    if a.contains(':') {
+        a.to_string()
+    } else {
+        format!("{a}:{default_port}")
+    }
 }
 
 /// Прямое TCP-подключение (локальная сеть).
 pub async fn connect_direct(addr: &str, default_port: u16) -> Result<Transport, String> {
-    let addr = addr.trim().to_string();
-    let full = if addr.contains(':') {
-        addr
-    } else {
-        format!("{addr}:{default_port}")
-    };
+    let full = with_port(addr, default_port);
     match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&full)).await {
         Ok(Ok(stream)) => {
             let _ = stream.set_nodelay(true);
@@ -239,6 +359,12 @@ mod tests {
         assert_eq!(s.relay(), "example.com:21117");
         assert!(s.is_configured());
         assert!(!ServerAddr::new("  ", 1, 2).is_configured());
+    }
+
+    #[test]
+    fn port_is_added_when_missing() {
+        assert_eq!(with_port("192.168.1.10", 21115), "192.168.1.10:21115");
+        assert_eq!(with_port(" 192.168.1.10:5000 ", 21115), "192.168.1.10:5000");
     }
 
     #[tokio::test]

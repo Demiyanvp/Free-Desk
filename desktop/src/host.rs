@@ -61,7 +61,9 @@ async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config) {
         Ok(l) => l,
         Err(e) => {
             ctx.error(format!(
-                "Не удалось открыть порт {} для прямых подключений: {}. Возможно, порт занят другой программой.",
+                "Не удалось открыть порт {} для прямых подключений: {}. \
+                 Проверьте, не запущена ли вторая копия Free-Desk и не занимает ли порт другая программа: \
+                 подключиться к вам по IP сейчас невозможно.",
                 cfg.lan_port, e
             ));
             ctx.host_running.store(false, Ordering::SeqCst);
@@ -79,6 +81,8 @@ async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config) {
         match tokio::time::timeout(Duration::from_millis(400), listener.accept()).await {
             Ok(Ok((stream, addr))) => {
                 let _ = stream.set_nodelay(true);
+                // Пишем в журнал сразу: так видно, дошло ли подключение до этого компьютера.
+                ctx.log(format!("Входящее подключение с {addr} (локальная сеть)"));
                 let ctx2 = ctx.clone();
                 tokio::spawn(async move {
                     serve(
@@ -188,6 +192,23 @@ async fn signaling_session(ctx: &Arc<Ctx>, cfg: &crate::config::Config) -> Resul
     }
 }
 
+/// Понятное объяснение того, почему рукопожатие не состоялось.
+fn handshake_reason(e: &session::SessionError) -> String {
+    match e {
+        session::SessionError::Io(io)
+            if io.kind() == std::io::ErrorKind::UnexpectedEof
+                || io.kind() == std::io::ErrorKind::ConnectionReset
+                || io.kind() == std::io::ErrorKind::ConnectionAborted =>
+        {
+            "клиент закрыл соединение, не закончив рукопожатие (другая версия Free-Desk, \
+             подключилась не Free-Desk или обрыв сети)"
+                .to_string()
+        }
+        session::SessionError::Io(io) => format!("обрыв сети: {io}"),
+        other => format!("{other}"),
+    }
+}
+
 /// Обслужить одно подключение (рукопожатие + сессия).
 pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String) {
     let cfg = ctx.snapshot();
@@ -231,7 +252,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String) {
     let hs = match result {
         Ok(h) => h,
         Err(e) => {
-            ctx.error(format!("Подключение отклонено: {e}"));
+            ctx.error(format!("Подключение не установлено: {}", handshake_reason(&e)));
             return;
         }
     };

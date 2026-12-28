@@ -16,7 +16,35 @@ mod owner;
 
 use std::sync::Arc;
 
+/// Записывать внутренние ошибки (паники) в файл рядом с программой.
+///
+/// Сборка для Windows запускается без консоли, поэтому без этого хука
+/// сообщение о панике фоновой задачи просто исчезало бы.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let text = format!("{info}");
+        eprintln!("Внутренняя ошибка Free-Desk: {text}");
+        let path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("freodesk-panic.log")))
+            .unwrap_or_else(|| std::path::PathBuf::from("freodesk-panic.log"));
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "[{ms}] {text}");
+        }
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    install_panic_hook();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
