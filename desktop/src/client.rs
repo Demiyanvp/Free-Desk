@@ -186,6 +186,24 @@ async fn run(
             }
         };
         match msg {
+            Message::Permissions { profile } => {
+                ctx.set_remote(profile);
+                ctx.log(format!(
+                    "Удалённый ПК назначил права: {} ({})",
+                    profile.label(),
+                    profile.permissions.describe()
+                ));
+                if !profile.allows(freodesk_core::permissions::PermissionSet::CONTROL_INPUT) {
+                    ctx.view_only.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ctx.log(
+                        "Управление недоступно по профилю прав: сессия идёт в режиме просмотра"
+                            .to_string(),
+                    );
+                }
+                if !profile.allows(freodesk_core::permissions::PermissionSet::VIEW_SCREEN) {
+                    ctx.log("Удалённый ПК не разрешает просмотр экрана".to_string());
+                }
+            }
             Message::VideoFrame {
                 seq,
                 width,

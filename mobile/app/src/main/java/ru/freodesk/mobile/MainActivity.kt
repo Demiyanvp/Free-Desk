@@ -61,6 +61,24 @@ class MainActivity : Activity(), ScreenView.Listener {
 
         @Volatile
         private var liveTarget = ""
+
+        // Права сессии: те же номера битов, что в ядре (`PermissionSet`).
+        private const val P_VIEW = 1
+        private const val P_CONTROL = 1 shl 1
+        private const val P_CLIP_READ = 1 shl 2
+        private const val P_CLIP_WRITE = 1 shl 3
+        private const val P_FILES = 1 shl 4
+        private const val P_AUDIO = 1 shl 5
+        private const val P_PRINT = 1 shl 6
+        private const val P_SPECIAL = 1 shl 7
+        private const val P_HOTKEYS = 1 shl 8
+
+        private const val PROFILE_VIEW_ONLY = 0
+        private const val PROFILE_CONTROL = 1
+        private const val PROFILE_FILES_ONLY = 2
+        private const val PROFILE_PRINT_ONLY = 3
+        private const val PROFILE_FULL = 4
+        private const val PROFILE_CUSTOM = 5
     }
 
     private lateinit var targetEdit: EditText
@@ -381,6 +399,8 @@ class MainActivity : Activity(), ScreenView.Listener {
             val h = handle
             if (h == 0L) {
                 status("Нет подключения")
+            } else if (!allows(P_SPECIAL)) {
+                status("Профиль прав не разрешает Ctrl+Alt+Del")
             } else {
                 Native.specialKey(h, 1)
                 status("Отправлено Ctrl+Alt+Del")
@@ -549,6 +569,46 @@ class MainActivity : Activity(), ScreenView.Listener {
 
     private fun prefs() = getSharedPreferences("freodesk", Context.MODE_PRIVATE)
 
+    // ------------------------------------------------------------------
+    // Профиль прав от удалённого компьютера
+    // ------------------------------------------------------------------
+
+    /** Маска прав сессии; -1 — прав пока нет (соединение не установлено). */
+    private fun perms(): Int {
+        val h = handle
+        if (h == 0L) return -1
+        return try {
+            Native.permissions(h) and 0xFFFF
+        } catch (t: Throwable) {
+            -1
+        }
+    }
+
+    private fun allows(flag: Int): Boolean {
+        val mask = perms()
+        return mask < 0 || (mask and flag) != 0
+    }
+
+    private fun profileTitle(): String? {
+        val h = handle
+        if (h == 0L) return null
+        val packed = try {
+            Native.permissions(h)
+        } catch (t: Throwable) {
+            return null
+        }
+        if (packed < 0) return null
+        val kind = packed ushr 16
+        if (kind == PROFILE_FULL || kind == PROFILE_CUSTOM) return null
+        return when (kind) {
+            PROFILE_VIEW_ONLY -> "права: только просмотр"
+            PROFILE_CONTROL -> "права: управление"
+            PROFILE_FILES_ONLY -> "права: только файлы"
+            PROFILE_PRINT_ONLY -> "права: только печать"
+            else -> null
+        }
+    }
+
     private fun status(text: String) {
         statusText.text = text
         lastStatus = text
@@ -642,6 +702,10 @@ class MainActivity : Activity(), ScreenView.Listener {
             return
         }
         if (vks.isEmpty()) return
+        if (!allows(P_CONTROL)) {
+            status("Профиль прав не разрешает управление")
+            return
+        }
         releaseModifiers()
         val modifiers = vks.dropLast(1)
         val key = vks.last()
@@ -658,6 +722,10 @@ class MainActivity : Activity(), ScreenView.Listener {
     private fun sendKey(vk: Int) {
         val h = handle
         if (h == 0L) return
+        if (!allows(P_CONTROL)) {
+            status("Профиль прав не разрешает управление")
+            return
+        }
         Native.keyEvent(h, vk, true, 0)
         Native.keyEvent(h, vk, false, 0)
     }
@@ -701,6 +769,15 @@ class MainActivity : Activity(), ScreenView.Listener {
 
     /** Переключить режим экрана и сообщить хосту, нужно ли управление. */
     private fun applyMode(mode: ScreenView.Mode) {
+        if (
+            (mode == ScreenView.Mode.TOUCH || mode == ScreenView.Mode.TRACKPAD) &&
+            !allows(P_CONTROL)
+        ) {
+            status("Профиль прав не разрешает управление: остаётся просмотр")
+            screenView.mode = ScreenView.Mode.VIEW
+            modeButton.text = ScreenView.Mode.VIEW.title
+            return
+        }
         screenView.mode = mode
         modeButton.text = mode.title
         val h = handle
@@ -719,6 +796,7 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         parts.add("режим: " + screenView.mode.title)
         val h = handle
+        profileTitle()?.let { parts.add(it) }
         if (h == 0L) {
             parts.add("не подключено")
         } else if (screenView.mode == ScreenView.Mode.VIEW || screenView.mode == ScreenView.Mode.ZOOM) {
@@ -787,6 +865,10 @@ class MainActivity : Activity(), ScreenView.Listener {
         val h = handle
         if (h == 0L) {
             status("Нет подключения")
+            return
+        }
+        if (!allows(P_FILES)) {
+            status("Профиль прав не разрешает передачу файлов")
             return
         }
         Thread {

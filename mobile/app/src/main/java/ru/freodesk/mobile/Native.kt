@@ -94,6 +94,9 @@ object Native {
     /** Текст последней ошибки (пустая строка, если ошибок нет). */
     external fun lastError(): ByteArray
 
+    /** Права сессии: `(код профиля << 16) | маска`, -1 — нет сессии. */
+    external fun permissions(handle: Long): Int
+
     fun lastErrorText(): String {
         return try {
             String(lastError(), Charsets.UTF_8)

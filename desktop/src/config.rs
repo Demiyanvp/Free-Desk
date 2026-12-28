@@ -36,6 +36,10 @@ fn default_return_delay() -> u64 {
     1000
 }
 
+fn default_profile_kind() -> u8 {
+    freodesk_core::permissions::ProfileKind::Full.to_u8()
+}
+
 /// Доверенное устройство: подключается без подтверждения на этом компьютере.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustedDevice {
@@ -82,6 +86,12 @@ pub struct Config {
     /// Передавать звук с этого компьютера подключённым клиентам.
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
+    /// Профиль прав, который этот компьютер даёт подключённым клиентам.
+    #[serde(default = "default_profile_kind")]
+    pub profile_kind: u8,
+    /// Свои права для профиля «Свой набор».
+    #[serde(default)]
+    pub custom_permissions: u16,
     /// Разрешать удалённый ввод по умолчанию.
     #[serde(default = "default_true")]
     pub allow_input_by_default: bool,
@@ -125,6 +135,8 @@ impl Config {
             owner_return_delay_ms: default_return_delay(),
             intercept_hotkeys: false,
             audio_enabled: true,
+            profile_kind: default_profile_kind(),
+            custom_permissions: freodesk_core::permissions::PermissionSet::all().bits(),
             allow_input_by_default: true,
             accept_lan: true,
             lan_discovery: true,
@@ -132,6 +144,17 @@ impl Config {
             recent_targets: Vec::new(),
             last_target: String::new(),
             warning_ack: false,
+        }
+    }
+
+    /// Профиль прав для новых подключений к этому компьютеру.
+    pub fn permission_profile(&self) -> freodesk_core::permissions::PermissionProfile {
+        use freodesk_core::permissions::{PermissionProfile, PermissionSet, ProfileKind};
+        let kind = ProfileKind::from_u8(self.profile_kind);
+        if kind == ProfileKind::Custom {
+            PermissionProfile::custom(PermissionSet::from_bits(self.custom_permissions))
+        } else {
+            PermissionProfile::new(kind)
         }
     }
 

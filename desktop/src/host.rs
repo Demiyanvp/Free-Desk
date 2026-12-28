@@ -10,6 +10,7 @@ use crate::history;
 use crate::input;
 use crate::owner::OwnerMonitor;
 use freodesk_core::net::{ChannelReader, ChannelWriter, Transport};
+use freodesk_core::permissions::{PermissionSet, PermissionProfile};
 use freodesk_core::protocol::{scan_flags, special_key, AuthMode, Message};
 use freodesk_core::session::{self, ApprovalRequest};
 use freodesk_core::signaling::SignalingClient;
@@ -403,6 +404,22 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     let (writer, mut reader) = hs.channel.split();
     let writer = Arc::new(Mutex::new(writer));
 
+    // Профиль прав назначает владелец ПК; клиент узнаёт его первым сообщением
+    // и показывает, что ему разрешено, а агент проверяет каждое действие сам.
+    let profile: PermissionProfile = ctx.grant();
+    {
+        let _ = writer
+            .lock()
+            .await
+            .send(&Message::Permissions { profile })
+            .await;
+    }
+    ctx.log(format!("Профиль прав для подключения: {}", profile.label()));
+    if !profile.allows(PermissionSet::CONTROL_INPUT) {
+        ctx.input_allowed.store(false, Ordering::SeqCst);
+        ctx.log("Управление вводом закрыто профилем прав: сессия идёт в режиме просмотра".to_string());
+    }
+
     // Очередь отправки из интерфейса хоста (например, файлов) — в тот же канал.
     let (host_out_tx, mut host_out_rx) = mpsc::channel::<Message>(64);
     ctx.set_session_out(Some(host_out_tx));
@@ -422,11 +439,14 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     // --- трансляция экрана ---
     let stop_capture = Arc::new(AtomicBool::new(false));
     let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(3);
-    {
+    if profile.allows(PermissionSet::VIEW_SCREEN) {
         let stop = stop_capture.clone();
         let quality = cfg.quality;
         let fps = cfg.fps.clamp(1, 60);
         std::thread::spawn(move || capture_thread(stop, frame_tx, quality, fps));
+    } else {
+        drop(frame_tx);
+        ctx.log("Профиль прав не разрешает просмотр экрана: трансляция выключена".to_string());
     }
     // Сколько кусков звука ждёт отправки: пока звук ждёт, видео не занимает канал.
     let audio_pending = Arc::new(AtomicU64::new(0));
@@ -514,7 +534,11 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         guard.clone(),
         client_control.clone(),
     ));
-    let clip_task = tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()));
+    let clip_task = if profile.allows(PermissionSet::CLIPBOARD_READ) {
+        tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()))
+    } else {
+        tokio::spawn(async {})
+    };
 
     let reason = input_loop(
         &ctx,
@@ -834,9 +858,11 @@ async fn input_loop(
             Err(e) if e.is_ignorable() => continue,
             Err(e) => return format!("соединение прервано: {e}"),
         };
+        let perms = ctx.grant();
         let allowed = ctx.input_allowed.load(Ordering::SeqCst)
             && !guard.is_blocked()
-            && client_control.load(Ordering::SeqCst);
+            && client_control.load(Ordering::SeqCst)
+            && perms.allows(PermissionSet::CONTROL_INPUT);
         ctx.overlay.set_visible(!allowed);
         match msg {
             Message::MouseMove { x, y } => {
@@ -875,7 +901,9 @@ async fn input_loop(
                 }
             }
             Message::SpecialKey { kind } => {
-                if allowed {
+                if !perms.allows(PermissionSet::SPECIAL_KEYS) {
+                    ctx.log("Служебная клавиша отклонена: профиль прав её не разрешает".to_string());
+                } else if allowed {
                     if kind == special_key::CTRL_ALT_DEL {
                         match input::send_sas() {
                             Ok(()) => ctx.log("Отправлено Ctrl+Alt+Del".to_string()),
@@ -893,13 +921,18 @@ async fn input_loop(
                 flags,
                 down,
             } => {
-                if allowed {
+                if !perms.allows(PermissionSet::HOTKEYS) {
+                    ctx.log("Горячие клавиши отклонены: профиль прав их не разрешает".to_string());
+                } else if allowed {
                     input::scan_key(scan_code, flags & scan_flags::EXTENDED != 0, down);
                     guard.mark_inject(None);
                     ctx.remote_active.store(true, Ordering::SeqCst);
                 }
             }
             Message::ClipboardText { text } => {
+                if !perms.allows(PermissionSet::CLIPBOARD_WRITE) {
+                    continue;
+                }
                 guard.set_clipboard_seen(text.clone());
                 if let Ok(mut clipboard) = arboard::Clipboard::new() {
                     let _ = clipboard.set_text(text);
@@ -936,12 +969,23 @@ async fn input_loop(
                     });
                 }
             }
-            Message::FileStart { id, name, size } => files::begin(ctx, id, &name, size),
-            Message::FileChunk { id, data } => files::write(id, &data),
+            Message::FileStart { id, name, size } => {
+                if perms.allows(PermissionSet::FILE_TRANSFER) {
+                    files::begin(ctx, id, &name, size)
+                } else {
+                    ctx.log("Передача файлов отклонена: профиль прав её не разрешает".to_string());
+                }
+            }
+            Message::FileChunk { id, data } => {
+                if perms.allows(PermissionSet::FILE_TRANSFER) {
+                    files::write(id, &data)
+                }
+            }
             Message::FileEnd { id } => files::finish(ctx, id),
             Message::FileCancel { id, .. } => files::cancel(ctx, id),
             Message::AudioRequest { want } => {
-                let host_allows = ctx.audio_enabled.load(Ordering::SeqCst);
+                let host_allows =
+                    ctx.audio_enabled.load(Ordering::SeqCst) && perms.allows(PermissionSet::AUDIO);
                 let now_on = want && host_allows;
                 audio_on.store(now_on, Ordering::SeqCst);
                 if now_on {

@@ -673,7 +673,10 @@ impl App {
                     self.ctx.request_disconnect();
                 }
                 if busy {
-                    let allowed = !self.ctx.view_only.load(Ordering::SeqCst);
+                    let allowed = !self.ctx.view_only.load(Ordering::SeqCst)
+                        && self
+                            .ctx
+                            .remote_allows(freodesk_core::permissions::PermissionSet::SPECIAL_KEYS);
                     let response = ui.add_enabled(
                         allowed,
                         egui::Button::new("Ctrl+Alt+Del").small(),
@@ -681,9 +684,9 @@ impl App {
                     if response
                         .on_hover_text(
                             "Отправить защищённое сочетание на удалённый компьютер \
-                             (вход в систему, диспетчер задач, блокировка). Работает при праве \
-                             на управление; на удалённом ПК нужны права администратора или \
-                             запуск как служба.",
+                             (вход в систему, диспетчер задач, блокировка). Нужно право \
+                             «служебные клавиши» в профиле прав; на удалённом ПК ещё нужны \
+                             права администратора или запуск как служба.",
                         )
                         .clicked()
                     {
@@ -731,6 +734,21 @@ impl App {
             });
 
             if busy {
+                let profile = self.ctx.remote();
+                if profile.kind != freodesk_core::permissions::ProfileKind::Full {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Права от удалённого ПК: {} — {}",
+                            profile.kind.title(),
+                            profile.permissions.describe()
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(255, 190, 90)),
+                    );
+                }
+            }
+
+            if busy {
                 ui.add_space(8.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(egui::RichText::new("Файлы").strong().size(16.0));
@@ -750,7 +768,16 @@ impl App {
                                 .hint_text("C:\\Users\\Имя\\Документы\\отчёт.pdf")
                                 .desired_width(280.0),
                         );
-                        if ui.button("Отправить").clicked() {
+                        let can_send = self
+                            .ctx
+                            .remote_allows(freodesk_core::permissions::PermissionSet::FILE_TRANSFER);
+                        if ui
+                            .add_enabled(can_send, egui::Button::new("Отправить"))
+                            .on_disabled_hover_text(
+                                "Удалённый ПК не разрешает передачу файлов (профиль прав)",
+                            )
+                            .clicked()
+                        {
                             files::start_send(self.ctx.clone(), self.file_path.clone());
                         }
                         if ui.button("Открыть папку").clicked() {
@@ -1078,6 +1105,75 @@ impl App {
                 self.settings.allow_input_by_default = allow;
                 self.ctx.input_allowed.store(allow, Ordering::SeqCst);
             }
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Профиль прав для подключений").strong());
+            let current = freodesk_core::permissions::ProfileKind::from_u8(self.settings.profile_kind);
+            let mut chosen = current;
+            egui::ComboBox::from_id_source("profile_kind")
+                .selected_text(current.title())
+                .show_ui(ui, |ui| {
+                    for kind in freodesk_core::permissions::ProfileKind::ALL {
+                        ui.selectable_value(&mut chosen, kind, kind.title());
+                    }
+                });
+            let mut changed = chosen != current;
+            if changed {
+                self.settings.profile_kind = chosen.to_u8();
+                if chosen != freodesk_core::permissions::ProfileKind::Custom {
+                    self.settings.custom_permissions = chosen.permissions().bits();
+                }
+            }
+            if chosen == freodesk_core::permissions::ProfileKind::Custom {
+                use freodesk_core::permissions::PermissionSet;
+                let mut bits = PermissionSet::from_bits(self.settings.custom_permissions);
+                let mut flags = [
+                    ("Смотреть экран", PermissionSet::VIEW_SCREEN),
+                    ("Управлять мышью и клавиатурой", PermissionSet::CONTROL_INPUT),
+                    ("Читать буфер обмена", PermissionSet::CLIPBOARD_READ),
+                    ("Писать в буфер обмена", PermissionSet::CLIPBOARD_WRITE),
+                    ("Передавать файлы", PermissionSet::FILE_TRANSFER),
+                    ("Передавать звук", PermissionSet::AUDIO),
+                    ("Печатать на принтере оператора", PermissionSet::PRINT),
+                    ("Служебные клавиши (Ctrl+Alt+Del)", PermissionSet::SPECIAL_KEYS),
+                    ("Горячие клавиши", PermissionSet::HOTKEYS),
+                ];
+                for (title, flag) in flags.iter_mut() {
+                    let mut on = bits.has(*flag);
+                    if ui.checkbox(&mut on, *title).changed() {
+                        bits = if on {
+                            bits.with(*flag)
+                        } else {
+                            bits.without(*flag)
+                        };
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.settings.custom_permissions = bits.bits();
+                }
+            }
+            if changed {
+                self.ctx.set_grant(self.settings.permission_profile());
+                self.ctx.save();
+            }
+            let profile = self.settings.permission_profile();
+            ui.label(
+                egui::RichText::new(format!("Разрешено: {}", profile.permissions.describe()))
+                    .small()
+                    .weak(),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Профиль действует на новые подключения к этому компьютеру. Только просмотр \
+                     закрывает ввод, файлы, печать и горячие клавиши; агент проверяет каждое \
+                     действие сам, поэтому запрет не зависит от версии клиента.",
+                )
+                .small()
+                .weak(),
+            );
         });
 
         ui.add_space(8.0);

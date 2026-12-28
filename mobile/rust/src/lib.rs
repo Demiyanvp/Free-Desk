@@ -12,7 +12,7 @@ use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 
@@ -74,6 +74,9 @@ struct Session {
     owner_local: Arc<AtomicBool>,
     /// Принятый звук с компьютера.
     audio: Arc<Mutex<AudioSlot>>,
+    /// Профиль прав, назначенный удалённым ПК (байт профиля и маска прав).
+    permission_kind: Arc<AtomicU8>,
+    permission_bits: Arc<AtomicU16>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<i64, Arc<Session>>>> = OnceLock::new();
@@ -127,6 +130,14 @@ fn start(
     let input_allowed = Arc::new(AtomicBool::new(true));
     let owner_local = Arc::new(AtomicBool::new(false));
     let audio_slot = Arc::new(Mutex::new(AudioSlot::default()));
+    // По умолчанию считаем, что разрешено всё: настоящий профиль придёт первым
+    // сообщением сессии и заменит эту догадку.
+    let permission_kind = Arc::new(AtomicU8::new(
+        freodesk_core::permissions::ProfileKind::Full.to_u8(),
+    ));
+    let permission_bits = Arc::new(AtomicU16::new(
+        freodesk_core::permissions::PermissionSet::all().bits(),
+    ));
 
     let session = Arc::new(Session {
         input: tx,
@@ -135,6 +146,8 @@ fn start(
         input_allowed: input_allowed.clone(),
         owner_local: owner_local.clone(),
         audio: audio_slot.clone(),
+        permission_kind: permission_kind.clone(),
+        permission_bits: permission_bits.clone(),
     });
     if let Ok(mut map) = sessions().lock() {
         map.insert(handle, session);
@@ -244,6 +257,15 @@ fn start(
                             slot.push(sample_rate, channels, pcm);
                         }
                     }
+                    Ok(Message::Permissions { profile }) => {
+                        permission_kind.store(profile.kind.to_u8(), Ordering::SeqCst);
+                        permission_bits.store(profile.permissions.bits(), Ordering::SeqCst);
+                        files::log(&format!(
+                            "Права от компьютера: {} ({})",
+                            profile.kind.title(),
+                            profile.permissions.describe()
+                        ));
+                    }
                     Ok(Message::InputToggle { allowed }) => {
                         input_allowed.store(allowed, Ordering::SeqCst);
                     }
@@ -276,6 +298,18 @@ fn start(
     });
 
     handle
+}
+
+/// Права сессии: старшие 16 бит — код профиля, младшие — маска прав.
+fn permissions_packed(handle: i64) -> jint {
+    match session_of(handle) {
+        Some(session) => {
+            let kind = session.permission_kind.load(Ordering::SeqCst) as i32;
+            let bits = session.permission_bits.load(Ordering::SeqCst) as i32;
+            (kind << 16) | bits
+        }
+        None => -1,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +563,16 @@ pub extern "system" fn Java_ru_freodesk_mobile_Native_scanKey(
             down: down != 0,
         });
     }
+}
+
+/// Права, назначенные удалённым компьютером: `(код профиля << 16) | маска`.
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_permissions(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jint {
+    permissions_packed(handle as i64)
 }
 
 /// Папка, в которую складывать принятые файлы (задаёт приложение).

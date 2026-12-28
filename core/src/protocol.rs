@@ -66,6 +66,8 @@ pub const MSG_FILE_CANCEL: u8 = 0x19;
 pub const MSG_SPECIAL_KEY: u8 = 0x1a;
 /// Клавиша по физическому скан-коду (как на настоящей клавиатуре).
 pub const MSG_SCAN_KEY: u8 = 0x1b;
+/// Профиль прав клиента в этой сессии.
+pub const MSG_PERMISSIONS: u8 = 0x1c;
 
 /// Служебные комбинации для `SpecialKey.kind`.
 pub mod special_key {
@@ -247,6 +249,10 @@ pub enum Message {
     /// Служебная комбинация (см. `special_key`).
     SpecialKey {
         kind: u8,
+    },
+    /// Профиль прав, назначенный владельцем ПК.
+    Permissions {
+        profile: crate::permissions::PermissionProfile,
     },
     /// Клавиша по физическому скан-коду: агент применит свою раскладку.
     ScanKey {
@@ -562,6 +568,13 @@ pub fn encode(msg: &Message) -> Vec<u8> {
             w.u8(MSG_SPECIAL_KEY);
             w.u8(*kind);
         }
+        Message::Permissions { profile } => {
+            w.u8(MSG_PERMISSIONS);
+            let bytes = profile.encode();
+            w.u8(bytes[0]);
+            w.u8(bytes[1]);
+            w.u8(bytes[2]);
+        }
         Message::ScanKey {
             scan_code,
             flags,
@@ -732,6 +745,9 @@ pub fn decode(body: &[u8]) -> Result<Message, ProtocolError> {
             Ok(Message::FileChunk { id, data })
         }
         MSG_SPECIAL_KEY => Ok(Message::SpecialKey { kind: r.u8()? }),
+        MSG_PERMISSIONS => Ok(Message::Permissions {
+            profile: crate::permissions::PermissionProfile::decode([r.u8()?, r.u8()?, r.u8()?]),
+        }),
         MSG_SCAN_KEY => Ok(Message::ScanKey {
             scan_code: r.u16_le()?,
             flags: r.u8()?,
@@ -907,6 +923,11 @@ mod tests {
         roundtrip(&Message::SpecialKey {
             kind: special_key::CTRL_ALT_DEL,
         });
+        for kind in crate::permissions::ProfileKind::ALL {
+            roundtrip(&Message::Permissions {
+                profile: crate::permissions::PermissionProfile::new(kind),
+            });
+        }
         roundtrip(&Message::ScanKey {
             scan_code: 0x1E,
             flags: scan_flags::EXTENDED,
