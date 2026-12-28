@@ -48,6 +48,24 @@ object Native {
 
     external fun setClipboard(handle: Long, text: ByteArray)
 
+    /** Папка для принятых файлов (абсолютный путь в UTF-8). */
+    external fun setFilesDir(dir: ByteArray)
+
+    /** Очередное сообщение о передаче файлов или null. */
+    external fun pollFileEvent(): String?
+
+    /** Начать отправку файла. Возвращает номер передачи (0 — не удалось). */
+    external fun sendFileStart(handle: Long, name: ByteArray, size: Long): Int
+
+    /** Отправить кусок файла. */
+    external fun sendFileChunk(handle: Long, id: Int, data: ByteArray): Boolean
+
+    /** Завершить отправку файла. */
+    external fun sendFileEnd(handle: Long, id: Int)
+
+    /** Отменить отправку файла. */
+    external fun sendFileCancel(handle: Long, id: Int)
+
     /** Очередной кусок звука: [каналы][частота u16 LE][16-битные отсчёты] или null. */
     external fun readAudio(handle: Long): ByteArray?
 

@@ -11,6 +11,7 @@ mod capture;
 mod client;
 mod config;
 mod ctx;
+mod files;
 mod history;
 mod host;
 mod input;

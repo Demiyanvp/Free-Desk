@@ -5,6 +5,7 @@
 use crate::audio;
 use crate::capture::{self, Capture};
 use crate::ctx::{ApprovalRequestUi, Ctx, UiEvent};
+use crate::files;
 use crate::history;
 use crate::input;
 use crate::owner::OwnerMonitor;
@@ -402,6 +403,10 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     let (writer, mut reader) = hs.channel.split();
     let writer = Arc::new(Mutex::new(writer));
 
+    // Виртуальная мышь клиента появляется там, где сейчас курсор ПК.
+    let (host_cx, host_cy) = input::cursor_position();
+    ctx.overlay.set_position(host_cx, host_cy);
+
     // --- трансляция экрана ---
     let stop_capture = Arc::new(AtomicBool::new(false));
     let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(3);
@@ -411,12 +416,22 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
         let fps = cfg.fps.clamp(1, 60);
         std::thread::spawn(move || capture_thread(stop, frame_tx, quality, fps));
     }
+    // Сколько кусков звука ждёт отправки: пока звук ждёт, видео не занимает канал.
+    let audio_pending = Arc::new(AtomicU64::new(0));
     let ctx_video = ctx.clone();
     let writer_video = writer.clone();
+    let audio_pending_video = audio_pending.clone();
     let video_task = tokio::spawn(async move {
         while let Some(msg) = frame_rx.recv().await {
             if ctx_video.session_kill.load(Ordering::SeqCst) {
                 break;
+            }
+            // Даём дорогу звуку: ждём до 40 мс, пока он не отправится.
+            for _ in 0..20 {
+                if audio_pending_video.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
             if writer_video.lock().await.send(&msg).await.is_err() {
                 break;
@@ -468,7 +483,10 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
                 pcm: chunk.pcm,
             };
             seq = seq.wrapping_add(1);
-            if writer_audio.lock().await.send(&msg).await.is_err() {
+            audio_pending.fetch_add(1, Ordering::SeqCst);
+            let sent = writer_audio.lock().await.send(&msg).await;
+            audio_pending.fetch_sub(1, Ordering::SeqCst);
+            if sent.is_err() {
                 break;
             }
         }
@@ -478,7 +496,12 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
     let guard = Arc::new(ControlGuard::new());
     // Клиент может сам отказаться от управления (режим просмотра на телефоне).
     let client_control = Arc::new(AtomicBool::new(true));
-    let guard_task = tokio::spawn(owner_guard(ctx.clone(), writer.clone(), guard.clone()));
+    let guard_task = tokio::spawn(owner_guard(
+        ctx.clone(),
+        writer.clone(),
+        guard.clone(),
+        client_control.clone(),
+    ));
     let clip_task = tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()));
 
     let reason = input_loop(
@@ -588,16 +611,28 @@ fn dist(a: (i32, i32), b: (i32, i32)) -> i32 {
 
 /// Сторож: определяет, что владелец ПК взял управление обратно,
 /// и следит за переключателем «Разрешить / Заблокировать ввод».
-async fn owner_guard(ctx: Arc<Ctx>, writer: Arc<Mutex<ChannelWriter>>, guard: Arc<ControlGuard>) {
+async fn owner_guard(
+    ctx: Arc<Ctx>,
+    writer: Arc<Mutex<ChannelWriter>>,
+    guard: Arc<ControlGuard>,
+    client_control: Arc<AtomicBool>,
+) {
     let mut monitor = OwnerMonitor::new();
     let mut allowed_last = ctx.input_allowed.load(Ordering::SeqCst);
     let mut remote_reported = false;
     let mut suspicious_ticks = 0u32;
     loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
         if ctx.session_kill.load(Ordering::SeqCst) {
             break;
         }
+
+        // Виртуальная мышь клиента видна всё время, пока он не управляет:
+        // в режиме просмотра, при блокировке ввода и после перехвата владельцем.
+        let viewing = !client_control.load(Ordering::SeqCst);
+        ctx.overlay.set_visible(
+            viewing || !ctx.input_allowed.load(Ordering::SeqCst) || guard.is_blocked(),
+        );
 
         // 1. Локальный ввод владельца.
         //
@@ -608,8 +643,13 @@ async fn owner_guard(ctx: Arc<Ctx>, writer: Arc<Mutex<ChannelWriter>>, guard: Ar
         let since_inject = guard
             .now_ms()
             .saturating_sub(guard.last_inject_ms.load(Ordering::SeqCst));
-        let mouse_diverged = dist(actual, guard.expected()) > 24 && since_inject > 180;
-        let keyboard_local = monitor.poll_local_input() && since_inject > 300;
+        // Если хук ввода работает, его отметка — самое надёжное: она не считает
+        // внедрённый ввод, поэтому перехват срабатывает сразу, даже когда клиент
+        // непрерывно двигает мышь. Запасной путь требует паузы в своём вводе.
+        let local_input = monitor.poll_local_input();
+        let hook = crate::owner::hook_ready();
+        let mouse_diverged = dist(actual, guard.expected()) > 24 && (since_inject > 180 || hook);
+        let keyboard_local = local_input && (since_inject > 300 || hook);
 
         if mouse_diverged {
             suspicious_ticks = suspicious_ticks.saturating_add(1);
@@ -855,6 +895,10 @@ async fn input_loop(
                     });
                 }
             }
+            Message::FileStart { id, name, size } => files::begin(ctx, id, &name, size),
+            Message::FileChunk { id, data } => files::write(id, &data),
+            Message::FileEnd { id } => files::finish(ctx, id),
+            Message::FileCancel { id, .. } => files::cancel(ctx, id),
             Message::AudioRequest { want } => {
                 let host_allows = ctx.audio_enabled.load(Ordering::SeqCst);
                 let now_on = want && host_allows;

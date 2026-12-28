@@ -116,6 +116,8 @@ impl Ctx {
             lan_peers: Mutex::new(Vec::new()),
         });
         crate::overlay::spawn(ctx.overlay.clone());
+        // Хук мыши и клавиатуры: нужен, чтобы перехват владельцем был мгновенным.
+        crate::owner::spawn_hook();
         ctx
     }
 
@@ -156,6 +158,19 @@ impl Ctx {
             if let Some(tx) = guard.as_ref() {
                 let _ = tx.try_send(msg);
             }
+        }
+    }
+
+    /// Отправить сообщение с ожиданием места в очереди.
+    /// Нужно для файлов: терять куски нельзя. Вызывать только из обычного потока.
+    pub fn send_input_blocking(&self, msg: Message) -> bool {
+        let tx = match self.input_tx.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return false,
+        };
+        match tx {
+            Some(sender) => sender.blocking_send(msg).is_ok(),
+            None => false,
         }
     }
 

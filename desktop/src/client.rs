@@ -1,6 +1,7 @@
 //! Клиентская сторона в Windows-приложении: подключение (через ядро),
 //! просмотр экрана и отправка ввода.
 
+use crate::files;
 use crate::ctx::{Ctx, FrameData, UiEvent};
 use freodesk_core::client::ServerAddr;
 use freodesk_core::protocol::Message;
@@ -205,6 +206,10 @@ async fn run(
                 }
                 ctx.emit(UiEvent::Frame(frame));
             }
+            Message::FileStart { id, name, size } => files::begin(&ctx, id, &name, size),
+            Message::FileChunk { id, data } => files::write(id, &data),
+            Message::FileEnd { id } => files::finish(&ctx, id),
+            Message::FileCancel { id, .. } => files::cancel(&ctx, id),
             Message::AudioFrame {
                 sample_rate,
                 channels,

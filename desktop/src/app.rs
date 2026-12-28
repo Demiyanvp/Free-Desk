@@ -3,6 +3,7 @@
 use crate::client::{self, Target};
 use crate::config::Config;
 use crate::ctx::{ApprovalRequestUi, Ctx, FrameData, UiEvent};
+use crate::files;
 use crate::history;
 use crate::host;
 use freodesk_core::id;
@@ -36,6 +37,8 @@ pub struct App {
     connect_pin: String,
     /// Разрешить управление (мышь и клавиатура) при подключении.
     connect_control: bool,
+    /// Путь к файлу, который отправляем удалённой стороне.
+    file_path: String,
     /// Принимать звук с удалённого компьютера.
     connect_audio: bool,
     settings: Config,
@@ -90,6 +93,7 @@ impl App {
             connect_target,
             connect_pin: String::new(),
             connect_control: true,
+            file_path: String::new(),
             connect_audio: true,
             settings,
             local_ip: local_ip().unwrap_or_else(|| "—".to_string()),
@@ -630,6 +634,32 @@ impl App {
                 if busy && ui.button("Отключиться").clicked() {
                     self.ctx.request_disconnect();
                 }
+                if busy {
+                    // Режим можно переключать на ходу — прямо с этой стороны.
+                    let viewing = self.ctx.view_only.load(Ordering::SeqCst);
+                    let label = if viewing {
+                        "Режим: просмотр"
+                    } else {
+                        "Режим: управление"
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text(
+                            "Просмотр — мышь и клавиатура на удалённый компьютер не уходят, \
+                             видна только картинка. Управление — вернуться к работе.",
+                        )
+                        .clicked()
+                    {
+                        let now_view = !viewing;
+                        self.ctx.view_only.store(now_view, Ordering::SeqCst);
+                        self.ctx.send_input(Message::ControlRequest { want: !now_view });
+                        self.push_log(if now_view {
+                            "Режим просмотра: ввод не отправляется".to_string()
+                        } else {
+                            "Управление включено".to_string()
+                        });
+                    }
+                }
                 if !busy && ui.button("Проверить адрес").clicked() {
                     self.check_target();
                 }
@@ -640,6 +670,59 @@ impl App {
                     ui.label(egui::RichText::new(self.status.clone()).color(egui::Color32::from_rgb(120, 200, 255)));
                 }
             });
+
+            if busy {
+                ui.add_space(8.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Файлы").strong().size(16.0));
+                    ui.label(
+                        egui::RichText::new(
+                            "Передача в обе стороны: файл, отправленный отсюда, появится у \
+                             удалённой стороны, а присланные ею файлы складываются в \
+                             «Загрузки\\Free-Desk».",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Путь к файлу:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.file_path)
+                                .hint_text("C:\\Users\\Имя\\Документы\\отчёт.pdf")
+                                .desired_width(280.0),
+                        );
+                        if ui.button("Отправить").clicked() {
+                            files::start_send(self.ctx.clone(), self.file_path.clone());
+                        }
+                        if ui.button("Открыть папку").clicked() {
+                            files::open_download_dir(&self.ctx);
+                        }
+                    });
+                    let received = files::received_files();
+                    if received.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Принятых файлов пока нет.")
+                                .small()
+                                .weak(),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("Принятые файлы:").small());
+                        for (name, size) in received.iter().take(5) {
+                            ui.label(format!("• {} — {}", name, files::human_size(*size)));
+                        }
+                        if received.len() > 5 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "…и ещё {} — откройте папку",
+                                    received.len() - 5
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                    }
+                });
+            }
 
             let recent = self.ctx.snapshot().recent_targets;
             if !recent.is_empty() {

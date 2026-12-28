@@ -189,6 +189,9 @@ mod platform {
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
     const LWA_COLORKEY: u32 = 0x1;
+    /// Общая прозрачность окна: стрелка видна, но не мешает.
+    const LWA_ALPHA: u32 = 0x2;
+    const CURSOR_ALPHA: u8 = 150;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_HIDE: i32 = 0;
     const SWP_NOSIZE: u32 = 0x0001;
@@ -288,7 +291,8 @@ mod platform {
         if hwnd.is_null() {
             return None;
         }
-        SetLayeredWindowAttributes(hwnd, KEY_COLOR, 0, LWA_COLORKEY);
+        // Цветовой ключ убирает фон, LWA_ALPHA делает саму стрелку полупрозрачной.
+        SetLayeredWindowAttributes(hwnd, KEY_COLOR, CURSOR_ALPHA, LWA_COLORKEY | LWA_ALPHA);
         Some(hwnd)
     }
 
