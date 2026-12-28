@@ -1,0 +1,1206 @@
+//! Интерфейс Free-Desk (полностью на русском языке).
+
+use crate::client::{self, Target};
+use crate::config::Config;
+use crate::ctx::{ApprovalRequestUi, Ctx, FrameData, UiEvent};
+use crate::host;
+use freodesk_core::id;
+use freodesk_core::protocol::Message;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Main,
+    Connect,
+    Settings,
+}
+
+pub struct App {
+    ctx: Arc<Ctx>,
+    rt: Arc<tokio::runtime::Runtime>,
+    tab: Tab,
+    logs: Vec<String>,
+    status: String,
+    error: Option<String>,
+    approval: Option<ApprovalRequestUi>,
+    pending_frame: Option<FrameData>,
+    texture: Option<egui::TextureHandle>,
+    tex_size: (u16, u16),
+    frames_in_second: u32,
+    fps_mark: Instant,
+    remote_fps: f32,
+    connect_target: String,
+    connect_pin: String,
+    settings: Config,
+    local_ip: String,
+    primary_down: bool,
+    secondary_down: bool,
+    last_modifiers: egui::Modifiers,
+    show_viewer: bool,
+    warning_collapsed: bool,
+    cursor_pos: (u16, u16),
+    cursor_shape: u8,
+}
+
+impl App {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        ctx: Arc<Ctx>,
+        rt: Arc<tokio::runtime::Runtime>,
+    ) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        cc.egui_ctx.set_style(style);
+
+        let cfg = ctx.snapshot();
+        let connect_target = cfg.last_target.clone();
+        let settings = cfg.clone();
+        let mut app = Self {
+            ctx: ctx.clone(),
+            rt,
+            tab: Tab::Main,
+            logs: Vec::new(),
+            status: String::new(),
+            error: None,
+            approval: None,
+            pending_frame: None,
+            texture: None,
+            tex_size: (0, 0),
+            frames_in_second: 0,
+            fps_mark: Instant::now(),
+            remote_fps: 0.0,
+            connect_target,
+            connect_pin: String::new(),
+            settings,
+            local_ip: local_ip().unwrap_or_else(|| "—".to_string()),
+            primary_down: false,
+            secondary_down: false,
+            last_modifiers: egui::Modifiers::NONE,
+            show_viewer: true,
+            warning_collapsed: cfg.warning_ack,
+            cursor_pos: (0, 0),
+            cursor_shape: 0,
+        };
+        app.push_log(format!(
+            "Ваш ID: {}. Настройки хранятся в файле freodesk.json рядом с программой.",
+            id::format_id(cfg.id)
+        ));
+
+        // Автоматически начинаем принимать подключения.
+        host::start(&app.rt, app.ctx.clone());
+        app.push_log("Приём подключений включён автоматически.");
+        app
+    }
+
+    fn push_log(&mut self, text: impl Into<String>) {
+        let t = text.into();
+        let stamp = chrono_like_now();
+        self.logs.push(format!("[{stamp}] {t}"));
+        if self.logs.len() > 300 {
+            self.logs.remove(0);
+        }
+    }
+
+    fn drain_events(&mut self, egui_ctx: &egui::Context) {
+        let events: Vec<UiEvent> = {
+            let ctx = self.ctx.clone();
+            let mut rx = ctx.take_rx();
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        };
+        for ev in events {
+            match ev {
+                UiEvent::Log(text) => self.push_log(text),
+                UiEvent::Error(text) => {
+                    self.push_log(format!("Ошибка: {text}"));
+                    self.error = Some(text);
+                }
+                UiEvent::Status(text) => self.status = text,
+                UiEvent::Approval(req) => {
+                    self.approval = Some(req);
+                }
+                UiEvent::Frame(frame) => {
+                    self.frames_in_second += 1;
+                    self.pending_frame = Some(frame);
+                    egui_ctx.request_repaint();
+                }
+                UiEvent::SessionStarted {
+                    peer_name,
+                    peer_id,
+                    via,
+                } => {
+                    self.push_log(format!(
+                        "Сессия начата: {peer_name} (ID {}), {via}",
+                        id::format_id(peer_id)
+                    ));
+                    self.status = format!("Подключено: {peer_name}");
+                    self.show_viewer = true;
+                }
+                UiEvent::SessionEnded { reason } => {
+                    self.push_log(format!("Сессия завершена: {reason}"));
+                    self.status.clear();
+                    self.texture = None;
+                    self.pending_frame = None;
+                    self.primary_down = false;
+                    self.secondary_down = false;
+                }
+                UiEvent::Control {
+                    remote_active,
+                    input_allowed,
+                } => {
+                    let _ = remote_active;
+                    let _ = input_allowed;
+                }
+            }
+        }
+    }
+
+    fn session_active(&self) -> bool {
+        self.ctx.session_active.load(Ordering::SeqCst)
+    }
+
+    // ------------------------------------------------------------------
+    // Верхняя панель
+    // ------------------------------------------------------------------
+    fn draw_header(&mut self, ctx: &egui::Context) {
+        let id_text = id::format_id(self.ctx.snapshot().id);
+        egui::TopBottomPanel::top("header")
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(24, 26, 31)).inner_margin(12.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(egui::RichText::new("Free-Desk").strong().size(22.0));
+                    ui.label(
+                        egui::RichText::new("удалённый рабочий стол")
+                            .weak()
+                            .size(13.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let running = self.ctx.host_running.load(Ordering::SeqCst);
+                        let (dot, label) = if running {
+                            (egui::Color32::from_rgb(80, 200, 120), "Готов к подключениям")
+                        } else {
+                            (egui::Color32::from_rgb(200, 120, 80), "Приём выключен")
+                        };
+                        ui.label(egui::RichText::new(label).color(dot));
+                        ui.label("●");
+                        ui.separator();
+                        ui.label(egui::RichText::new(format!("ID: {id_text}")).strong().size(16.0));
+                    });
+                });
+            });
+    }
+
+    // ------------------------------------------------------------------
+    // Предупреждение безопасности
+    // ------------------------------------------------------------------
+    fn draw_warning(&mut self, ui: &mut egui::Ui) {
+        if self.warning_collapsed {
+            return;
+        }
+        let frame = egui::Frame::none()
+            .fill(egui::Color32::from_rgb(80, 62, 12))
+            .rounding(egui::Rounding::same(8.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("⚠").size(20.0).color(egui::Color32::from_rgb(255, 200, 70)));
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Передавайте свой ID и принимайте подключения только от людей, \
+                             которым вы полностью доверяете",
+                        )
+                        .strong()
+                        .color(egui::Color32::from_rgb(255, 226, 150)),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Любой, кто подключится, увидит ваш экран и сможет управлять \
+                             мышью и клавиатурой, пока вы не отключите его.",
+                        )
+                        .small()
+                        .color(egui::Color32::from_rgb(220, 205, 160)),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if ui.button("Понятно").clicked() {
+                        self.warning_collapsed = true;
+                        if let Ok(mut g) = self.ctx.cfg.lock() {
+                            g.warning_ack = true;
+                        }
+                        self.ctx.save();
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    // ------------------------------------------------------------------
+    // Вкладка «Главная»
+    // ------------------------------------------------------------------
+    fn draw_main(&mut self, ui: &mut egui::Ui) {
+        self.draw_warning(ui);
+        let cfg = self.ctx.snapshot();
+        let id_text = id::format_id(cfg.id);
+
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Ваш адрес (ID)").weak());
+                    ui.label(egui::RichText::new(id_text.clone()).size(32.0).strong());
+                });
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    if ui.button("Копировать ID").clicked() {
+                        let digits = id_text.replace(' ', "");
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(digits.clone());
+                        }
+                        ui.output_mut(|o| o.copied_text = digits.clone());
+                        self.push_log("ID скопирован в буфер обмена");
+                    }
+                    if ui.button("Скопировать адрес для локальной сети").clicked() {
+                        let addr = format!("{}:{}", self.local_ip, cfg.lan_port);
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(addr.clone());
+                        }
+                        ui.output_mut(|o| o.copied_text = addr.clone());
+                        self.push_log(format!("Адрес скопирован: {addr}"));
+                    }
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Адрес в локальной сети:").weak());
+                ui.monospace(format!("{}:{}", self.local_ip, cfg.lan_port));
+                ui.label(
+                    egui::RichText::new("(подключение по IP работает без сервера)")
+                        .small()
+                        .weak(),
+                );
+            });
+            if cfg.server_configured() {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Сервер:").weak());
+                    ui.monospace(cfg.signal_addr());
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Сервер не задан — подключения по ID через интернет недоступны. \
+                         Укажите свой сервер в разделе «Настройки».",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(230, 180, 90)),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Доступ к этому компьютеру").strong());
+            let mut mode = self.settings.auth_mode.clone();
+            let mut pin = self.settings.pin.clone();
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut mode, "approval".to_string(), "Подтверждать в один клик");
+                ui.radio_value(&mut mode, "pin".to_string(), "Запрашивать PIN-код");
+            });
+            if mode == "pin" {
+                ui.horizontal(|ui| {
+                    ui.label("PIN-код (минимум 4 символа):");
+                    let resp = ui.add(egui::TextEdit::singleline(&mut pin).width(120.0).password(false));
+                    if resp.changed() {
+                        changed = true;
+                    }
+                    if ui.button("Случайный").clicked() {
+                        pin = gen_pin();
+                        changed = true;
+                    }
+                });
+            }
+            if mode != self.settings.auth_mode {
+                changed = true;
+            }
+            if changed {
+                self.settings.auth_mode = mode;
+                self.settings.pin = pin;
+                if let Ok(mut g) = self.ctx.cfg.lock() {
+                    g.auth_mode = self.settings.auth_mode.clone();
+                    g.pin = self.settings.pin.clone();
+                }
+                self.ctx.save();
+            }
+
+            ui.horizontal(|ui| {
+                let running = self.ctx.host_running.load(Ordering::SeqCst);
+                if running {
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new("Остановить приём подключений")
+                                .color(egui::Color32::from_rgb(255, 170, 160)),
+                        ))
+                        .clicked()
+                    {
+                        host::stop(&self.ctx);
+                        self.push_log("Приём подключений остановлен");
+                    }
+                } else if ui.button("Начать приём подключений").clicked() {
+                    host::start(&self.rt, self.ctx.clone());
+                    self.push_log("Приём подключений запущен");
+                }
+                ui.label(
+                    egui::RichText::new("Входящий запрос появится отдельным окном.")
+                        .small()
+                        .weak(),
+                );
+            });
+        });
+
+        ui.add_space(8.0);
+        if let Some(approval) = self.approval.as_ref() {
+            let name = approval.client_name.clone();
+            let cid = approval.client_id;
+            let mut respond: Option<bool> = None;
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(40, 60, 45))
+                .rounding(egui::Rounding::same(8.0))
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("⚠ Запрос на подключение")
+                            .strong()
+                            .size(16.0),
+                    );
+                    ui.label(format!(
+                        "«{name}» (ID {}) хочет подключиться к этому компьютеру и увидеть ваш экран.",
+                        id::format_id(cid)
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                egui::RichText::new("Принять").strong(),
+                            ))
+                            .clicked()
+                        {
+                            respond = Some(true);
+                        }
+                        if ui.button("Отклонить").clicked() {
+                            respond = Some(false);
+                        }
+                    });
+                });
+            if let Some(answer) = respond {
+                if let Some(req) = self.approval.take() {
+                    let _ = req.respond.send(answer);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Вкладка «Подключиться»
+    // ------------------------------------------------------------------
+    fn draw_connect(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Подключиться к другому компьютеру").strong().size(16.0));
+            ui.label(
+                egui::RichText::new(
+                    "Введите 9-значный ID (через интернет, нужен сервер) или IP-адрес \
+                     в локальной сети, например 192.168.1.10.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("ID или IP-адрес:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.connect_target)
+                        .hint_text("123 456 789 или 192.168.1.10")
+                        .width(240.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("PIN-код (если требуется):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.connect_pin)
+                        .hint_text("необязательно")
+                        .width(160.0),
+                );
+            });
+            ui.add_space(4.0);
+            let busy = self.session_active();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new(egui::RichText::new("Подключиться").strong()))
+                    .clicked()
+                {
+                    self.begin_connect();
+                }
+                if busy && ui.button("Отключиться").clicked() {
+                    self.ctx.request_disconnect();
+                }
+                if !self.status.is_empty() {
+                    ui.label(egui::RichText::new(self.status.clone()).color(egui::Color32::from_rgb(120, 200, 255)));
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(
+                "Как это работает: соединение всегда защищено сквозным шифрованием \
+                 (X25519 + ChaCha20-Poly1305). Сервер лишь помогает найти компьютеры \
+                 друг друга и, если прямое соединение невозможно, передаёт шифрованный поток.",
+            )
+            .small()
+            .weak(),
+        );
+    }
+
+    fn begin_connect(&mut self) {
+        let target_text = self.connect_target.trim().to_string();
+        if target_text.is_empty() {
+            self.error = Some("Укажите ID или IP-адрес".to_string());
+            return;
+        }
+        let pin = {
+            let p = self.connect_pin.trim().to_string();
+            if p.is_empty() {
+                None
+            } else {
+                Some(p)
+            }
+        };
+
+        let target = match id::parse_id(&target_text) {
+            Some(host_id) => Target::ById(host_id),
+            None => Target::Lan(target_text.clone()),
+        };
+
+        if matches!(target, Target::ById(_)) && !self.ctx.snapshot().server_configured() {
+            self.error = Some(
+                "Для подключения по ID нужен свой сервер сигналинга. Укажите адрес сервера \
+                 в разделе «Настройки» или подключитесь по IP-адресу в локальной сети."
+                    .to_string(),
+            );
+            return;
+        }
+
+        if let Ok(mut g) = self.ctx.cfg.lock() {
+            g.last_target = target_text;
+        }
+        self.ctx.save();
+        self.push_log("Начинаю подключение…");
+        client::connect(&self.rt, self.ctx.clone(), target, pin);
+    }
+
+    // ------------------------------------------------------------------
+    // Вкладка «Настройки»
+    // ------------------------------------------------------------------
+    fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Сеть").strong());
+            ui.horizontal(|ui| {
+                ui.label("Свой сервер сигналинга (домен или IP):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.server_host)
+                        .hint_text("например, мои-сервер.ру")
+                        .width(240.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Порт сигналинга:");
+                let mut p = self.settings.signal_port.to_string();
+                if ui
+                    .add(egui::TextEdit::singleline(&mut p).width(80.0))
+                    .changed()
+                {
+                    if let Ok(v) = p.parse::<u16>() {
+                        self.settings.signal_port = v;
+                    }
+                }
+                ui.label("Порт ретрансляции:");
+                let mut r = self.settings.relay_port.to_string();
+                if ui
+                    .add(egui::TextEdit::singleline(&mut r).width(80.0))
+                    .changed()
+                {
+                    if let Ok(v) = r.parse::<u16>() {
+                        self.settings.relay_port = v;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Порт прямых подключений (LAN):");
+                let mut p = self.settings.lan_port.to_string();
+                if ui
+                    .add(egui::TextEdit::singleline(&mut p).width(80.0))
+                    .changed()
+                {
+                    if let Ok(v) = p.parse::<u16>() {
+                        self.settings.lan_port = v;
+                    }
+                }
+                let mut accept = self.settings.accept_lan;
+                if ui.checkbox(&mut accept, "Принимать подключения в локальной сети").changed() {
+                    self.settings.accept_lan = accept;
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Качество трансляции").strong());
+            ui.add(egui::Slider::new(&mut self.settings.fps, 5..=60).text("кадров в секунду"));
+            ui.add(egui::Slider::new(&mut self.settings.quality, 20..=95).text("качество JPEG"));
+            ui.label(
+                egui::RichText::new(
+                    "На слабых каналах уменьшите частоту и качество — картинка станет плавнее.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Управление").strong());
+            ui.add(
+                egui::Slider::new(&mut self.settings.owner_return_delay_ms, 0..=3000)
+                    .text("задержка возврата управления владельцу, мс"),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Как только вы шевельнёте своей мышью или нажмёте клавишу, управление \
+                     вернётся к вам на это время, как в AnyDesk.",
+                )
+                .small()
+                .weak(),
+            );
+            let mut allow = self.settings.allow_input_by_default;
+            if ui
+                .checkbox(&mut allow, "Разрешать ввод с удалённого компьютера сразу")
+                .changed()
+            {
+                self.settings.allow_input_by_default = allow;
+                self.ctx.input_allowed.store(allow, Ordering::SeqCst);
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Применить и сохранить").clicked() {
+                self.apply_settings();
+            }
+            if ui.button("Вернуть значения по умолчанию").clicked() {
+                let id_keep = self.ctx.snapshot().id;
+                let mut fresh = Config::new_with_defaults();
+                fresh.id = id_keep;
+                fresh.server_host = self.settings.server_host.clone();
+                self.settings = fresh;
+                self.apply_settings();
+            }
+            ui.label(egui::RichText::new("Настройки сохраняются в freodesk.json").small().weak());
+        });
+    }
+
+    fn apply_settings(&mut self) {
+        let was_running = self.ctx.host_running.load(Ordering::SeqCst);
+        if let Ok(mut g) = self.ctx.cfg.lock() {
+            let id_keep = g.id;
+            let mut new_cfg = self.settings.clone();
+            new_cfg.id = id_keep;
+            new_cfg.pin = g.pin.clone();
+            new_cfg.auth_mode = g.auth_mode.clone();
+            self.settings = new_cfg.clone();
+            *g = new_cfg;
+        }
+        self.ctx
+            .owner_delay_ms
+            .store(self.settings.owner_return_delay_ms, Ordering::SeqCst);
+        self.ctx.save();
+        if was_running {
+            host::stop(&self.ctx);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            host::start(&self.rt, self.ctx.clone());
+        }
+        self.push_log("Настройки сохранены");
+    }
+
+    // ------------------------------------------------------------------
+    // Просмотр удалённого экрана (клиент)
+    // ------------------------------------------------------------------
+    fn draw_viewer(&mut self, ui: &mut egui::Ui) {
+        // Декодируем новый кадр в текстуру.
+        if let Some(frame) = self.pending_frame.take() {
+            if let Ok(img) = image::load_from_memory(&frame.jpeg) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color =
+                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                self.texture = Some(ui.ctx().load_texture(
+                    "remote_screen",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+                self.tex_size = (frame.width, frame.height);
+                self.cursor_pos = (frame.cursor.0, frame.cursor.1);
+                self.cursor_shape = frame.cursor.2;
+            }
+        }
+        if self.fps_mark.elapsed().as_secs() >= 1 {
+            self.remote_fps = self.frames_in_second as f32 / self.fps_mark.elapsed().as_secs_f32();
+            self.frames_in_second = 0;
+            self.fps_mark = Instant::now();
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Просмотр: {}×{} · {:.0} кадр/с",
+                    self.tex_size.0, self.tex_size.1, self.remote_fps
+                ))
+                .small()
+                .weak(),
+            );
+            if !self.ctx.input_allowed.load(Ordering::SeqCst) {
+                ui.label(
+                    egui::RichText::new("ввод заблокирован владельцем")
+                        .small()
+                        .color(egui::Color32::from_rgb(255, 170, 120)),
+                );
+            }
+        });
+
+        let (tw, th) = (self.tex_size.0 as f32, self.tex_size.1 as f32);
+        if tw < 1.0 || th < 1.0 {
+            ui.label("Ожидание изображения с удалённого компьютера…");
+            return;
+        }
+
+        let avail = ui.available_size();
+        let scale = (avail.x / tw).min(avail.y / th).clamp(0.05, 4.0);
+        let size = egui::vec2(tw * scale, th * scale);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::Rounding::same(4.0), egui::Color32::BLACK);
+        if let Some(tex) = &self.texture {
+            painter.image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        // Курсор удалённого ПК.
+        let cx = rect.min.x + self.cursor_pos.0 as f32 * scale;
+        let cy = rect.min.y + self.cursor_pos.1 as f32 * scale;
+        painter.line_segment(
+            [egui::pos2(cx, cy), egui::pos2(cx + 10.0, cy + 16.0)],
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 255, 255)),
+        );
+        let _ = self.cursor_shape;
+
+        if response.clicked() || response.dragged() {
+            response.request_focus();
+        }
+
+        // Мышь: координаты пересчитываем в пиксели удалённого экрана.
+        if let Some(pos) = response.hover_pos() {
+            let px = ((pos.x - rect.min.x) / scale).clamp(0.0, tw - 1.0) as u16;
+            let py = ((pos.y - rect.min.y) / scale).clamp(0.0, th - 1.0) as u16;
+            self.ctx.send_input(Message::MouseMove { x: px, y: py });
+        }
+        let primary = ui.input(|i| i.pointer.primary_down());
+        let secondary = ui.input(|i| i.pointer.secondary_down());
+        if primary && !self.primary_down && response.hovered() {
+            self.primary_down = true;
+            self.ctx.send_input(Message::MouseButton {
+                button: freodesk_core::protocol::mouse_button::LEFT,
+                down: true,
+            });
+        } else if !primary && self.primary_down {
+            self.primary_down = false;
+            self.ctx.send_input(Message::MouseButton {
+                button: freodesk_core::protocol::mouse_button::LEFT,
+                down: false,
+            });
+        }
+        if secondary && !self.secondary_down && response.hovered() {
+            self.secondary_down = true;
+            self.ctx.send_input(Message::MouseButton {
+                button: freodesk_core::protocol::mouse_button::RIGHT,
+                down: true,
+            });
+        } else if !secondary && self.secondary_down {
+            self.secondary_down = false;
+            self.ctx.send_input(Message::MouseButton {
+                button: freodesk_core::protocol::mouse_button::RIGHT,
+                down: false,
+            });
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll.abs() > 1.0 {
+                let notches = (scroll / 40.0).round() as i16;
+                let notches = if notches == 0 {
+                    scroll.signum() as i16
+                } else {
+                    notches
+                };
+                self.ctx.send_input(Message::MouseWheel { delta: notches });
+            }
+        }
+
+        // Клавиатура.
+        if response.has_focus() {
+            self.sync_modifiers(ui);
+            let events = ui.input(|i| i.events.clone());
+            for ev in events {
+                match ev {
+                    egui::Event::Text(text) => {
+                        for ch in text.chars() {
+                            if ch.is_control() {
+                                continue;
+                            }
+                            self.ctx.send_input(Message::KeyEvent {
+                                vk_code: 0,
+                                down: true,
+                                unicode: Some(ch),
+                            });
+                            self.ctx.send_input(Message::KeyEvent {
+                                vk_code: 0,
+                                down: false,
+                                unicode: Some(ch),
+                            });
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat: _,
+                        ..
+                    } => {
+                        if let Some(vk) = egui_key_to_vk(key) {
+                            self.ctx.send_input(Message::KeyEvent {
+                                vk_code: vk,
+                                down: pressed,
+                                unicode: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Передать нажатия модификаторов (Ctrl, Alt, Shift, Win).
+    fn sync_modifiers(&mut self, ui: &egui::Ui) {
+        let m = ui.input(|i| i.modifiers);
+        let prev = self.last_modifiers;
+        const VK_SHIFT: u16 = 0x10;
+        const VK_CONTROL: u16 = 0x11;
+        const VK_MENU: u16 = 0x12;
+        const VK_LWIN: u16 = 0x5B;
+        let table = [
+            (VK_CONTROL, prev.ctrl, m.ctrl),
+            (VK_MENU, prev.alt, m.alt),
+            (VK_SHIFT, prev.shift, m.shift),
+            (VK_LWIN, prev.mac_cmd || prev.command, m.mac_cmd || m.command),
+        ];
+        for (vk, before, now) in table {
+            if before != now {
+                self.ctx.send_input(Message::KeyEvent {
+                    vk_code: vk,
+                    down: now,
+                    unicode: None,
+                });
+            }
+        }
+        self.last_modifiers = m;
+    }
+
+    // ------------------------------------------------------------------
+    // Плавающая плашка активной сессии
+    // ------------------------------------------------------------------
+    fn draw_session_bar(&mut self, egui_ctx: &egui::Context) {
+        if !self.session_active() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let name = ctx.peer_label();
+        let via = ctx.peer_via_label();
+        let mut disconnect_clicked = false;
+        let mut toggle_input = false;
+
+        egui_ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("freodesk_session_bar"),
+            egui::ViewportBuilder::default()
+                .with_title("Free-Desk — активная сессия")
+                .with_inner_size([440.0, 148.0])
+                .with_min_inner_size([380.0, 130.0])
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_always_on_top(),
+            |bar_ctx, _class| {
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(26, 29, 35))
+                            .rounding(egui::Rounding::same(10.0))
+                            .inner_margin(egui::Margin::same(12.0)),
+                    )
+                    .show(bar_ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Активная сессия")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(120, 200, 255)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(via.clone())
+                                            .small()
+                                            .color(egui::Color32::GRAY),
+                                    );
+                                },
+                            );
+                        });
+                        ui.label(egui::RichText::new(name.clone()).size(17.0).strong());
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Отключиться")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(190, 50, 45))
+                                    .min_size(egui::vec2(140.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                disconnect_clicked = true;
+                            }
+                            let allow = ctx.input_allowed.load(Ordering::SeqCst);
+                            if ui
+                                .add(
+                                    egui::Button::new(if allow {
+                                        "Заблокировать ввод"
+                                    } else {
+                                        "Разрешить ввод"
+                                    })
+                                    .min_size(egui::vec2(160.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                toggle_input = true;
+                            }
+                        });
+                    });
+            },
+        );
+
+        if disconnect_clicked {
+            self.ctx.request_disconnect();
+            self.push_log("Отключение по команде пользователя");
+        }
+        if toggle_input {
+            let now = !self.ctx.input_allowed.load(Ordering::SeqCst);
+            self.ctx.input_allowed.store(now, Ordering::SeqCst);
+        }
+    }
+
+    fn draw_dialogs(&mut self, egui_ctx: &egui::Context) {
+        if let Some(err) = self.error.clone() {
+            let mut open = true;
+            egui::Window::new("Сообщение")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(egui_ctx, |ui| {
+                    ui.label(egui::RichText::new(err.clone()).color(egui::Color32::from_rgb(255, 180, 160)));
+                    ui.add_space(8.0);
+                    if ui.button("Закрыть").clicked() {
+                        self.error = None;
+                    }
+                });
+            if !open {
+                self.error = None;
+            }
+        }
+
+        if let Some(req) = self.approval.as_ref() {
+            let name = req.client_name.clone();
+            let cid = req.client_id;
+            let mut answer: Option<bool> = None;
+            egui::Window::new("Запрос на подключение")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(egui_ctx, |ui| {
+                    ui.label(egui::RichText::new(format!("«{name}»")).strong().size(16.0));
+                    ui.label(format!("ID: {}", id::format_id(cid)));
+                    ui.add_space(6.0);
+                    ui.label(
+                        "Этот пользователь хочет увидеть ваш экран и управлять компьютером. \
+                         Принимайте подключения только от тех, кому полностью доверяете.",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new("Принять").strong()))
+                            .clicked()
+                        {
+                            answer = Some(true);
+                        }
+                        if ui.button("Отклонить").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            if let Some(a) = answer {
+                if let Some(req) = self.approval.take() {
+                    let _ = req.respond.send(a);
+                    self.push_log(if a {
+                        "Подключение разрешено пользователем"
+                    } else {
+                        "Подключение отклонено пользователем"
+                    });
+                }
+            }
+        }
+    }
+
+    fn draw_logs(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("logs")
+            .exact_height(140.0)
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(20, 22, 26)).inner_margin(8.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Журнал").small().weak());
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for line in &self.logs {
+                            ui.label(egui::RichText::new(line).small().monospace());
+                        }
+                    });
+            });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, egui_ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(egui_ctx);
+        self.draw_header(egui_ctx);
+        self.draw_logs(egui_ctx);
+
+        if self.session_active() {
+            egui::CentralPanel::default().show(egui_ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Сессия: {}", self.ctx.peer_label()))
+                            .strong()
+                            .size(16.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(self.ctx.peer_via_label())
+                            .small()
+                            .weak(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Отключиться")
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(190, 50, 45)),
+                            )
+                            .clicked()
+                        {
+                            self.ctx.request_disconnect();
+                        }
+                    });
+                });
+                ui.separator();
+                if self.ctx.input_connected() && self.show_viewer {
+                    self.draw_viewer(ui);
+                } else if self.ctx.input_connected() {
+                    ui.label("Просмотр скрыт.");
+                    if ui.button("Показать экран").clicked() {
+                        self.show_viewer = true;
+                    }
+                } else {
+                    ui.label("Удалённый пользователь видит ваш экран.");
+                    ui.label(
+                        egui::RichText::new(
+                            "Пошевелите своей мышью или нажмите клавишу, чтобы мгновенно \
+                             вернуть управление себе.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
+            });
+        } else {
+            egui::CentralPanel::default().show(egui_ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(self.tab == Tab::Main, "Главная").clicked() {
+                        self.tab = Tab::Main;
+                    }
+                    if ui
+                        .selectable_label(self.tab == Tab::Connect, "Подключиться")
+                        .clicked()
+                    {
+                        self.tab = Tab::Connect;
+                    }
+                    if ui
+                        .selectable_label(self.tab == Tab::Settings, "Настройки")
+                        .clicked()
+                    {
+                        self.tab = Tab::Settings;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    match self.tab {
+                        Tab::Main => self.draw_main(ui),
+                        Tab::Connect => self.draw_connect(ui),
+                        Tab::Settings => self.draw_settings(ui),
+                    }
+                });
+            });
+        }
+
+        self.draw_session_bar(egui_ctx);
+        self.draw_dialogs(egui_ctx);
+
+        // Периодическая перерисовка для обновления кадров и статусов.
+        egui_ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
+}
+
+// ----------------------------------------------------------------------
+// Вспомогательные функции
+// ----------------------------------------------------------------------
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let candidates = [
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "C:\\Windows\\Fonts\\tahoma.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("cyrillic".to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "cyrillic".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("cyrillic".to_owned());
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn chrono_like_now() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let secs_of_day = now % 86_400;
+    let h = (secs_of_day / 3600 + 3) % 24; // московское время как ориентир
+    let m = (secs_of_day % 3600) / 60;
+    let s = secs_of_day % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn gen_pin() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let pin: u32 = rng.gen_range(100_000..1_000_000);
+    pin.to_string()
+}
+
+fn local_ip() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    socket.local_addr().ok().map(|a| a.ip().to_string())
+}
+
+/// Соответствие клавиш egui виртуальным кодам Windows.
+fn egui_key_to_vk(key: egui::Key) -> Option<u16> {
+    use egui::Key;
+    let vk = match key {
+        Key::Enter => 0x0D,
+        Key::Tab => 0x09,
+        Key::Escape => 0x1B,
+        Key::Backspace => 0x08,
+        Key::Delete => 0x2E,
+        Key::Space => 0x20,
+        Key::Insert => 0x2D,
+        Key::Home => 0x24,
+        Key::End => 0x23,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::ArrowUp => 0x26,
+        Key::ArrowDown => 0x28,
+        Key::ArrowLeft => 0x25,
+        Key::ArrowRight => 0x27,
+        Key::F1 => 0x70,
+        Key::F2 => 0x71,
+        Key::F3 => 0x72,
+        Key::F4 => 0x73,
+        Key::F5 => 0x74,
+        Key::F6 => 0x75,
+        Key::F7 => 0x76,
+        Key::F8 => 0x77,
+        Key::F9 => 0x78,
+        Key::F10 => 0x79,
+        Key::F11 => 0x7A,
+        Key::F12 => 0x7B,
+        _ => {
+            let name = format!("{key:?}");
+            let chars: Vec<char> = name.chars().collect();
+            if chars.len() == 1 {
+                let c = chars[0].to_ascii_uppercase();
+                if c.is_ascii_alphanumeric() {
+                    return Some(c as u16);
+                }
+            }
+            return None;
+        }
+    };
+    Some(vk)
+}

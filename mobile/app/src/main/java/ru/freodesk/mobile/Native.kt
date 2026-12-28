@@ -1,0 +1,65 @@
+package ru.freodesk.mobile
+
+/**
+ * Мост к ядру Free-Desk на Rust (нативная библиотека libfreodesk_mobile.so).
+ *
+ * Строки передаются как массивы байтов UTF-8, кадры экрана — одним массивом:
+ * [8 байт номер кадра][2 ширина][2 высота][2 X курсора][2 Y курсора][1 форма][JPEG].
+ */
+object Native {
+
+    init {
+        System.loadLibrary("freodesk_mobile")
+    }
+
+    /** Подключение по 9-значному ID через свой сервер сигналинга. */
+    external fun connectById(
+        hostId: Int,
+        server: ByteArray,
+        signalPort: Int,
+        relayPort: Int,
+        ourId: Int,
+        pin: ByteArray?,
+        name: ByteArray,
+        lanPort: Int
+    ): Long
+
+    /** Прямое подключение по IP-адресу в локальной сети. */
+    external fun connectLan(
+        address: ByteArray,
+        ourId: Int,
+        pin: ByteArray?,
+        name: ByteArray,
+        lanPort: Int
+    ): Long
+
+    /** Последний полученный кадр или null, если нового кадра нет. */
+    external fun recvFrame(handle: Long): ByteArray?
+
+    external fun mouseMove(handle: Long, x: Int, y: Int)
+
+    external fun mouseButton(handle: Long, button: Int, down: Boolean)
+
+    external fun wheel(handle: Long, delta: Int)
+
+    external fun keyEvent(handle: Long, vk: Int, down: Boolean, unicode: Int)
+
+    external fun textInput(handle: Long, text: ByteArray)
+
+    external fun setClipboard(handle: Long, text: ByteArray)
+
+    external fun disconnect(handle: Long)
+
+    external fun isConnected(handle: Long): Boolean
+
+    /** Текст последней ошибки (пустая строка, если ошибок нет). */
+    external fun lastError(): ByteArray
+
+    fun lastErrorText(): String {
+        return try {
+            String(lastError(), Charsets.UTF_8)
+        } catch (e: Throwable) {
+            ""
+        }
+    }
+}

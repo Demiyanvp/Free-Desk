@@ -1,0 +1,10 @@
+[workspace]
+members = ["core", "server", "desktop"]
+exclude = ["mobile/rust"]
+default-members = ["core", "server"]
+resolver = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

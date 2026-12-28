@@ -1,0 +1,585 @@
+//! Сторона владельца ПК: приём прямых подключений (LAN) и подключений
+//! через сервер сигналинга, трансляция экрана, приём ввода и
+//! перехват управления владельцем.
+
+use crate::capture::{self, Capture};
+use crate::ctx::{ApprovalRequestUi, Ctx, UiEvent};
+use crate::input;
+use crate::owner::OwnerMonitor;
+use freodesk_core::net::{ChannelReader, ChannelWriter, Transport};
+use freodesk_core::protocol::{AuthMode, Message};
+use freodesk_core::session::{self, ApprovalRequest};
+use freodesk_core::signaling::SignalingClient;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, Mutex};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Компьютер".to_string())
+}
+
+/// Запустить приём подключений.
+pub fn start(rt: &tokio::runtime::Runtime, ctx: Arc<Ctx>) {
+    if ctx.host_running.load(Ordering::SeqCst) {
+        return;
+    }
+    let cfg = ctx.snapshot();
+    ctx.host_cancel.store(false, Ordering::SeqCst);
+    ctx.host_running.store(true, Ordering::SeqCst);
+
+    if cfg.accept_lan {
+        rt.spawn(lan_listener(ctx.clone(), cfg.clone()));
+    }
+    if cfg.server_configured() {
+        rt.spawn(signaling_loop(ctx.clone(), cfg));
+    } else {
+        ctx.log("Сервер не настроен: работают только прямые подключения по локальной сети по IP-адресу.");
+    }
+}
+
+/// Остановить приём подключений.
+pub fn stop(ctx: &Arc<Ctx>) {
+    ctx.host_cancel.store(true, Ordering::SeqCst);
+    ctx.host_running.store(false, Ordering::SeqCst);
+    ctx.log("Приём подключений остановлен.");
+}
+
+async fn lan_listener(ctx: Arc<Ctx>, cfg: crate::config::Config) {
+    let addr = format!("0.0.0.0:{}", cfg.lan_port);
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            ctx.error(format!(
+                "Не удалось открыть порт {} для прямых подключений: {}. Возможно, порт занят другой программой.",
+                cfg.lan_port, e
+            ));
+            ctx.host_running.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+    ctx.log(format!(
+        "Прямые подключения по локальной сети: порт {}",
+        cfg.lan_port
+    ));
+    loop {
+        if ctx.host_cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(400), listener.accept()).await {
+            Ok(Ok((stream, addr))) => {
+                let _ = stream.set_nodelay(true);
+                let ctx2 = ctx.clone();
+                tokio::spawn(async move {
+                    serve(
+                        ctx2,
+                        Transport::Tcp(stream),
+                        format!("локальная сеть ({addr})"),
+                    )
+                    .await;
+                });
+            }
+            Ok(Err(e)) => {
+                ctx.error(format!("Ошибка приёма подключения: {e}"));
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Цикл работы с сервером сигналинга (переподключение при обрывах).
+async fn signaling_loop(ctx: Arc<Ctx>, cfg: crate::config::Config) {
+    loop {
+        if ctx.host_cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Err(e) = signaling_session(&ctx, &cfg).await {
+            if ctx.host_cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            ctx.error(format!("Сервер сигналинга: {e}"));
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn signaling_session(ctx: &Arc<Ctx>, cfg: &crate::config::Config) -> Result<(), String> {
+    let mut client = SignalingClient::connect(&cfg.signal_addr())
+        .await
+        .map_err(|e| format!("не удалось подключиться к {}: {e}", cfg.signal_addr()))?;
+    let reg = client
+        .register(cfg.id, "tcp")
+        .await
+        .map_err(|e| format!("ошибка регистрации: {e}"))?;
+    if reg.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!(
+            "сервер отклонил регистрацию: {}",
+            reg.get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("неизвестная причина")
+        ));
+    }
+    ctx.log(format!(
+        "Готов к подключениям по ID {} через сервер {}",
+        freodesk_core::id::format_id(cfg.id),
+        cfg.server_host
+    ));
+
+    loop {
+        if ctx.host_cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let incoming =
+            match tokio::time::timeout(Duration::from_secs(45), client.wait_incoming()).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return Err(format!("соединение с сервером потеряно: {e}")),
+                Err(_) => {
+                    let _ = client.ping().await;
+                    continue;
+                }
+            };
+        let kind = incoming.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if kind == "incoming" {
+            let from = incoming.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            ctx.status("Входящий запрос: соединение через сервер…");
+            client
+                .respond(from, true, "", "tcp")
+                .await
+                .map_err(|e| format!("не удалось ответить на запрос: {e}"))?;
+            let srv = freodesk_core::client::ServerAddr::new(
+                cfg.server_host.clone(),
+                cfg.signal_port,
+                cfg.relay_port,
+            );
+            match freodesk_core::client::relay_accept(&srv, cfg.id).await {
+                Ok(transport) => {
+                    let ctx2 = ctx.clone();
+                    tokio::spawn(async move {
+                        serve(
+                            ctx2,
+                            transport,
+                            "через сервер (сквозное шифрование)".to_string(),
+                        )
+                        .await;
+                    });
+                }
+                Err(e) => ctx.error(format!("Ретрансляция недоступна: {e}")),
+            }
+        } else if kind == "error" {
+            ctx.error(format!(
+                "Сервер: {}",
+                incoming
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("ошибка")
+            ));
+        }
+    }
+}
+
+/// Обслужить одно подключение (рукопожатие + сессия).
+pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String) {
+    let cfg = ctx.snapshot();
+    let (sw, sh) = capture::screen_size();
+    let auth_mode = if cfg.auth_mode == "pin" && cfg.pin.len() >= 4 {
+        AuthMode::Pin
+    } else {
+        AuthMode::Approval
+    };
+
+    let (appr_tx, mut appr_rx) = mpsc::channel::<ApprovalRequest>(4);
+    let ctx_appr = ctx.clone();
+    let bridge = tokio::spawn(async move {
+        while let Some(req) = appr_rx.recv().await {
+            ctx_appr.emit(UiEvent::Approval(ApprovalRequestUi {
+                client_name: req.client_name,
+                client_id: req.client_id,
+                respond: req.respond,
+            }));
+        }
+    });
+
+    let pin = if auth_mode == AuthMode::Pin {
+        Some(cfg.pin.clone())
+    } else {
+        None
+    };
+    let result = session::host_handshake(
+        transport,
+        cfg.id,
+        auth_mode,
+        pin,
+        (sw, sh),
+        host_name(),
+        false,
+        appr_tx,
+    )
+    .await;
+    bridge.abort();
+
+    let hs = match result {
+        Ok(h) => h,
+        Err(e) => {
+            ctx.error(format!("Подключение отклонено: {e}"));
+            return;
+        }
+    };
+
+    ctx.session_kill.store(false, Ordering::SeqCst);
+    ctx.session_active.store(true, Ordering::SeqCst);
+    ctx.remote_active.store(false, Ordering::SeqCst);
+    ctx.set_session_peer(hs.peer_name.clone(), via.clone());
+    ctx.emit(UiEvent::SessionStarted {
+        peer_name: hs.peer_name.clone(),
+        peer_id: hs.peer_id,
+        via: via.clone(),
+    });
+    ctx.log(format!(
+        "Подключён: {} (ID {}), {}",
+        hs.peer_name,
+        freodesk_core::id::format_id(hs.peer_id),
+        via
+    ));
+
+    let (writer, mut reader) = hs.channel.split();
+    let writer = Arc::new(Mutex::new(writer));
+
+    // --- трансляция экрана ---
+    let stop_capture = Arc::new(AtomicBool::new(false));
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(3);
+    {
+        let stop = stop_capture.clone();
+        let quality = cfg.quality;
+        let fps = cfg.fps.clamp(1, 60);
+        std::thread::spawn(move || capture_thread(stop, frame_tx, quality, fps));
+    }
+    let ctx_video = ctx.clone();
+    let writer_video = writer.clone();
+    let video_task = tokio::spawn(async move {
+        while let Some(msg) = frame_rx.recv().await {
+            if ctx_video.session_kill.load(Ordering::SeqCst) {
+                break;
+            }
+            if writer_video.lock().await.send(&msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // --- сторож перехвата управления владельцем и буфер обмена ---
+    let guard = Arc::new(ControlGuard::new());
+    let guard_task = tokio::spawn(owner_guard(ctx.clone(), writer.clone(), guard.clone()));
+    let clip_task = tokio::spawn(clipboard_loop(ctx.clone(), writer.clone(), guard.clone()));
+
+    let reason = input_loop(&ctx, &mut reader, &writer, &guard).await;
+
+    ctx.session_kill.store(true, Ordering::SeqCst);
+    stop_capture.store(true, Ordering::SeqCst);
+    video_task.abort();
+    guard_task.abort();
+    clip_task.abort();
+    ctx.session_active.store(false, Ordering::SeqCst);
+    ctx.remote_active.store(false, Ordering::SeqCst);
+    ctx.emit(UiEvent::SessionEnded {
+        reason: reason.clone(),
+    });
+    ctx.log(format!("Сессия завершена: {reason}"));
+}
+
+/// Общее состояние управления между обработчиком ввода и сторожем владельца.
+struct ControlGuard {
+    start: Instant,
+    blocked_until_ms: AtomicU64,
+    last_inject_ms: AtomicU64,
+    expected_cursor: StdMutex<(i32, i32)>,
+    clipboard_seen: StdMutex<String>,
+    last_takeover_log_ms: AtomicU64,
+}
+
+impl ControlGuard {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            blocked_until_ms: AtomicU64::new(0),
+            last_inject_ms: AtomicU64::new(0),
+            expected_cursor: StdMutex::new(input::cursor_position()),
+            clipboard_seen: StdMutex::new(String::new()),
+            last_takeover_log_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.now_ms() < self.blocked_until_ms.load(Ordering::SeqCst)
+    }
+
+    fn block_for(&self, delay_ms: u64) {
+        self.blocked_until_ms
+            .store(self.now_ms() + delay_ms, Ordering::SeqCst);
+    }
+
+    fn mark_inject(&self, pos: Option<(i32, i32)>) {
+        self.last_inject_ms.store(self.now_ms(), Ordering::SeqCst);
+        if let Some(p) = pos {
+            if let Ok(mut e) = self.expected_cursor.lock() {
+                *e = p;
+            }
+        }
+    }
+
+    fn expected(&self) -> (i32, i32) {
+        self.expected_cursor
+            .lock()
+            .map(|e| *e)
+            .unwrap_or((0, 0))
+    }
+
+    fn set_clipboard_seen(&self, text: String) {
+        if let Ok(mut c) = self.clipboard_seen.lock() {
+            *c = text;
+        }
+    }
+}
+
+fn dist(a: (i32, i32), b: (i32, i32)) -> i32 {
+    (a.0 - b.0).abs().max((a.1 - b.1).abs())
+}
+
+/// Сторож: определяет, что владелец ПК взял управление обратно,
+/// и следит за переключателем «Разрешить / Заблокировать ввод».
+async fn owner_guard(ctx: Arc<Ctx>, writer: Arc<Mutex<ChannelWriter>>, guard: Arc<ControlGuard>) {
+    let mut monitor = OwnerMonitor::new();
+    let mut allowed_last = ctx.input_allowed.load(Ordering::SeqCst);
+    let mut remote_reported = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if ctx.session_kill.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // 1. Локальный ввод владельца.
+        let actual = input::cursor_position();
+        let mouse_diverged = dist(actual, guard.expected()) > 8;
+        let since_inject = guard.now_ms().saturating_sub(guard.last_inject_ms.load(Ordering::SeqCst));
+        let keyboard_local = monitor.poll_local_input() && since_inject > 250;
+
+        if mouse_diverged || keyboard_local {
+            let delay = ctx.owner_delay_ms.load(Ordering::SeqCst);
+            guard.block_for(delay);
+            guard.mark_inject(Some(actual));
+            let was_remote = ctx.remote_active.swap(false, Ordering::SeqCst);
+            if was_remote || !remote_reported {
+                let _ = writer
+                    .lock()
+                    .await
+                    .send(&Message::OwnerTakeover { at_ms: now_ms() })
+                    .await;
+                let _ = writer
+                    .lock()
+                    .await
+                    .send(&Message::ControlState {
+                        owner_is_local: true,
+                        input_allowed: ctx.input_allowed.load(Ordering::SeqCst),
+                    })
+                    .await;
+                let now = guard.now_ms();
+                if now.saturating_sub(guard.last_takeover_log_ms.load(Ordering::SeqCst)) > 2500 {
+                    guard.last_takeover_log_ms.store(now, Ordering::SeqCst);
+                    ctx.log("Владелец ПК перехватил управление".to_string());
+                }
+                ctx.emit(UiEvent::Control {
+                    remote_active: false,
+                    input_allowed: ctx.input_allowed.load(Ordering::SeqCst),
+                });
+            }
+            remote_reported = false;
+        }
+
+        // 2. Сообщить клиенту об изменении режима ввода.
+        let allowed = ctx.input_allowed.load(Ordering::SeqCst);
+        if allowed != allowed_last {
+            allowed_last = allowed;
+            let _ = writer
+                .lock()
+                .await
+                .send(&Message::InputToggle { allowed })
+                .await;
+            let _ = writer
+                .lock()
+                .await
+                .send(&Message::ControlState {
+                    owner_is_local: !ctx.remote_active.load(Ordering::SeqCst),
+                    input_allowed: allowed,
+                })
+                .await;
+            ctx.emit(UiEvent::Control {
+                remote_active: ctx.remote_active.load(Ordering::SeqCst),
+                input_allowed: allowed,
+            });
+            ctx.log(if allowed {
+                "Ввод с удалённого компьютера разрешён".to_string()
+            } else {
+                "Ввод с удалённого компьютера заблокирован".to_string()
+            });
+        }
+        remote_reported = true;
+    }
+}
+
+/// Передача буфера обмена владельца клиенту (раз в 2 секунды).
+async fn clipboard_loop(ctx: Arc<Ctx>, writer: Arc<Mutex<ChannelWriter>>, guard: Arc<ControlGuard>) {
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if ctx.session_kill.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Ok(text) = clipboard.get_text() {
+            let seen = guard
+                .clipboard_seen
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            if !text.is_empty() && text != seen && text.len() < 200_000 {
+                guard.set_clipboard_seen(text.clone());
+                if writer
+                    .lock()
+                    .await
+                    .send(&Message::ClipboardText { text })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn capture_thread(stop: Arc<AtomicBool>, tx: mpsc::Sender<Message>, quality: u8, fps: u32) {
+    let mut capture = match Capture::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Захват экрана недоступен: {e}");
+            return;
+        }
+    };
+    let frame_time = Duration::from_millis(1000 / fps.max(1) as u64);
+    let mut seq: u64 = 0;
+    while !stop.load(Ordering::SeqCst) {
+        let started = Instant::now();
+        if let Ok(img) = capture.next_frame() {
+            let (w, h) = (img.width() as u16, img.height() as u16);
+            if let Ok(jpeg) = freodesk_core::video::encode_jpeg(&img, quality) {
+                let (cx, cy, shape) = input::cursor_info();
+                let msg = Message::VideoFrame {
+                    seq,
+                    width: w,
+                    height: h,
+                    cursor_x: cx.clamp(0, 65535) as u16,
+                    cursor_y: cy.clamp(0, 65535) as u16,
+                    cursor_shape: shape,
+                    jpeg,
+                };
+                seq = seq.wrapping_add(1);
+                if tx.blocking_send(msg).is_err() {
+                    break;
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let elapsed = started.elapsed();
+        if elapsed < frame_time {
+            std::thread::sleep(frame_time - elapsed);
+        }
+    }
+}
+
+async fn input_loop(
+    ctx: &Arc<Ctx>,
+    reader: &mut ChannelReader,
+    writer: &Arc<Mutex<ChannelWriter>>,
+    guard: &Arc<ControlGuard>,
+) -> String {
+    let mut reason = "соединение закрыто удалённой стороной".to_string();
+    loop {
+        if ctx.session_kill.load(Ordering::SeqCst) {
+            let _ = writer
+                .lock()
+                .await
+                .send(&Message::Disconnect { reason: 0 })
+                .await;
+            return "отключено владельцем ПК".to_string();
+        }
+        let msg = match reader.recv().await {
+            Ok(m) => m,
+            Err(e) => return format!("соединение прервано: {e}"),
+        };
+        let allowed = ctx.input_allowed.load(Ordering::SeqCst) && !guard.is_blocked();
+        match msg {
+            Message::MouseMove { x, y } => {
+                if allowed {
+                    input::move_mouse(x as i32, y as i32);
+                    guard.mark_inject(Some((x as i32, y as i32)));
+                    ctx.remote_active.store(true, Ordering::SeqCst);
+                }
+            }
+            Message::MouseButton { button, down } => {
+                if allowed {
+                    input::mouse_button_event(button, down);
+                    guard.mark_inject(None);
+                    ctx.remote_active.store(true, Ordering::SeqCst);
+                }
+            }
+            Message::MouseWheel { delta } => {
+                if allowed {
+                    input::mouse_wheel(delta);
+                    guard.mark_inject(None);
+                }
+            }
+            Message::KeyEvent {
+                vk_code,
+                down,
+                unicode,
+            } => {
+                if allowed {
+                    input::key_event(vk_code, down, unicode);
+                    guard.mark_inject(None);
+                    ctx.remote_active.store(true, Ordering::SeqCst);
+                }
+            }
+            Message::ClipboardText { text } => {
+                guard.set_clipboard_seen(text.clone());
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(text);
+                }
+            }
+            Message::Ping { ts } => {
+                let _ = writer.lock().await.send(&Message::Pong { ts }).await;
+            }
+            Message::Disconnect { .. } => {
+                reason = "удалённая сторона отключилась".to_string();
+                return reason;
+            }
+            _ => {}
+        }
+    }
+}

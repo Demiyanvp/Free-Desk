@@ -1,0 +1,220 @@
+//! Клиентская сторона в Windows-приложении: подключение (через ядро),
+//! просмотр экрана и отправка ввода.
+
+use crate::ctx::{Ctx, FrameData, UiEvent};
+use freodesk_core::client::ServerAddr;
+use freodesk_core::protocol::Message;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub use freodesk_core::client::Target;
+
+pub fn connect(
+    rt: &tokio::runtime::Runtime,
+    ctx: Arc<Ctx>,
+    target: Target,
+    pin: Option<String>,
+) {
+    rt.spawn(async move {
+        run(ctx, target, pin).await;
+    });
+}
+
+async fn run(ctx: Arc<Ctx>, target: Target, pin: Option<String>) {
+    let cfg = ctx.snapshot();
+    let server = if cfg.server_configured() {
+        Some(ServerAddr::new(
+            cfg.server_host.clone(),
+            cfg.signal_port,
+            cfg.relay_port,
+        ))
+    } else {
+        None
+    };
+    let via = match &target {
+        Target::Lan(_) => "прямое подключение".to_string(),
+        Target::ById(_) => "через сервер (сквозное шифрование)".to_string(),
+    };
+
+    ctx.session_kill.store(false, Ordering::SeqCst);
+    ctx.status("Подключение…");
+
+    let status_ctx = ctx.clone();
+    let on_status = move |s: &str| status_ctx.status(s);
+    let client_name = format!("{} ({})", crate::host::host_name(), cfg.id);
+
+    let hs = match freodesk_core::client::connect(
+        &target,
+        &server,
+        cfg.id,
+        client_name,
+        pin,
+        cfg.lan_port,
+        &on_status,
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            ctx.error(e);
+            ctx.status("");
+            return;
+        }
+    };
+
+    ctx.session_active.store(true, Ordering::SeqCst);
+    ctx.set_session_peer(hs.peer_name.clone(), via.clone());
+    ctx.emit(UiEvent::SessionStarted {
+        peer_name: hs.peer_name.clone(),
+        peer_id: hs.peer_id,
+        via: via.clone(),
+    });
+    ctx.log(format!(
+        "Подключено к {} (ID {}), {}",
+        hs.peer_name,
+        freodesk_core::id::format_id(hs.peer_id),
+        via
+    ));
+
+    let (writer, mut reader) = hs.channel.split();
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+
+    // Канал отправки ввода из интерфейса в сеть.
+    let (in_tx, mut in_rx) = mpsc::channel::<Message>(512);
+    if let Ok(mut g) = ctx.input_tx.lock() {
+        *g = Some(in_tx);
+    }
+    {
+        let ctx_in = ctx.clone();
+        let writer_in = writer.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = in_rx.recv().await {
+                if ctx_in.session_kill.load(Ordering::SeqCst) {
+                    break;
+                }
+                if writer_in.lock().await.send(&msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    // Поддержание соединения.
+    {
+        let ctx_ping = ctx.clone();
+        let writer_ping = writer.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if ctx_ping.session_kill.load(Ordering::SeqCst) {
+                    break;
+                }
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if writer_ping
+                    .lock()
+                    .await
+                    .send(&Message::Ping { ts })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut reason = "соединение закрыто".to_string();
+    loop {
+        if ctx.session_kill.load(Ordering::SeqCst) {
+            let _ = writer
+                .lock()
+                .await
+                .send(&Message::Disconnect { reason: 0 })
+                .await;
+            reason = "отключено пользователем".to_string();
+            break;
+        }
+        let msg = match reader.recv().await {
+            Ok(m) => m,
+            Err(e) => {
+                reason = format!("соединение прервано: {e}");
+                break;
+            }
+        };
+        match msg {
+            Message::VideoFrame {
+                seq,
+                width,
+                height,
+                cursor_x,
+                cursor_y,
+                cursor_shape,
+                jpeg,
+            } => {
+                let frame = FrameData {
+                    seq,
+                    width,
+                    height,
+                    cursor: (cursor_x, cursor_y, cursor_shape),
+                    jpeg,
+                };
+                if let Ok(mut g) = ctx.last_frame.lock() {
+                    *g = Some(frame.clone());
+                }
+                ctx.emit(UiEvent::Frame(frame));
+            }
+            Message::ClipboardText { text } => {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(text);
+                }
+                ctx.log("Буфер обмена обновлён с удалённого компьютера");
+            }
+            Message::OwnerTakeover { .. } => {
+                ctx.remote_active.store(false, Ordering::SeqCst);
+                ctx.status("Владелец удалённого ПК взял управление");
+                ctx.emit(UiEvent::Control {
+                    remote_active: false,
+                    input_allowed: true,
+                });
+            }
+            Message::ControlState {
+                owner_is_local,
+                input_allowed,
+            } => {
+                if owner_is_local && !input_allowed {
+                    ctx.status("Ввод на удалённом ПК заблокирован владельцем");
+                }
+            }
+            Message::InputToggle { allowed } => {
+                if allowed {
+                    ctx.status("");
+                } else {
+                    ctx.status("Владелец ПК заблокировал ввод");
+                }
+            }
+            Message::Disconnect { .. } => {
+                reason = "удалённый компьютер завершил сессию".to_string();
+                break;
+            }
+            Message::Ping { ts } => {
+                let _ = writer.lock().await.send(&Message::Pong { ts }).await;
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(mut g) = ctx.input_tx.lock() {
+        *g = None;
+    }
+    ctx.session_active.store(false, Ordering::SeqCst);
+    ctx.remote_active.store(false, Ordering::SeqCst);
+    ctx.status("");
+    ctx.emit(UiEvent::SessionEnded {
+        reason: reason.clone(),
+    });
+    ctx.log(format!("Сессия завершена: {reason}"));
+}

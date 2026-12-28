@@ -1,0 +1,201 @@
+name: Сборка Free-Desk
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Windows: портативный remote-desktop-portable.exe + сервер
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Получение кода
+        uses: actions/checkout@v4
+
+      - name: Установка Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Кэш Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Тесты ядра
+        run: cargo test -p freodesk-core --verbose
+
+      - name: Сборка портативного клиента
+        run: cargo build --release -p freodesk-desktop
+
+      - name: Сборка сервера для Windows
+        run: cargo build --release -p freodesk-server
+
+      - name: Подготовка файлов
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/remote-desktop.exe dist/remote-desktop-portable.exe
+          Copy-Item target/release/freodesk-server.exe dist/freodesk-server-windows.exe
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Артефакт — портативный .exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-portable
+          path: dist/remote-desktop-portable.exe
+          if-no-files-found: error
+
+      - name: Артефакт — сервер для Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-windows
+          path: dist/freodesk-server-windows.exe
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Linux: сервер сигналинга/ретрансляции для VPS
+  # ---------------------------------------------------------------------------
+  server-linux:
+    name: Сервер (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получение кода
+        uses: actions/checkout@v4
+
+      - name: Установка Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Кэш Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Сборка сервера
+        run: cargo build --release -p freodesk-server
+
+      - name: Подготовка файлов
+        run: |
+          mkdir -p dist
+          cp target/release/freodesk-server dist/freodesk-server-linux
+          chmod +x dist/freodesk-server-linux
+
+      - name: Артефакт — сервер для Linux
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-linux
+          path: dist/freodesk-server-linux
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Android: готовый .apk
+  # ---------------------------------------------------------------------------
+  android:
+    name: Android (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получение кода
+        uses: actions/checkout@v4
+
+      - name: Установка JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Установка Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Установка Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r26d
+          add-to-path: true
+
+      - name: Установка Rust с целями Android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Кэш Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mobile/rust
+
+      - name: Установка cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Сборка нативной библиотеки (Rust)
+        working-directory: mobile/rust
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../app/src/main/jniLibs build --release
+          find ../app/src/main/jniLibs -type f -name "*.so"
+
+      - name: Установка Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Сборка APK
+        run: gradle -p mobile assembleRelease --no-daemon --stacktrace
+
+      - name: Подготовка файлов
+        run: |
+          mkdir -p dist
+          cp mobile/app/build/outputs/apk/release/app-release.apk dist/freodesk-android.apk
+          ls -lh dist
+
+      - name: Артефакт — Android .apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/freodesk-android.apk
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Релиз: прикрепляем готовые файлы к GitHub Releases по тегу v*
+  # ---------------------------------------------------------------------------
+  release:
+    name: Публикация релиза
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, android, server-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Скачивание собранных файлов
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Список файлов
+        run: find artifacts -type f -exec ls -lh {} \;
+
+      - name: Создание релиза
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Free-Desk ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## Бесплатный удалённый рабочий стол без ограничений
+
+            **Скачайте нужный файл:**
+
+            * `remote-desktop-portable.exe` — портативный клиент для Windows.
+              Запускается без установки и без прав администратора.
+            * `freodesk-android.apk` — приложение для Android (просмотр экрана ПК
+              и управление с телефона).
+            * `freodesk-server-linux` / `freodesk-server-windows.exe` — свой сервер
+              сигналинга и ретрансляции для работы через интернет (необязателен:
+              в локальной сети достаточно прямого подключения по IP).
+
+            Подробная инструкция — в файле `README.md`.
+          files: |
+            artifacts/windows-portable/remote-desktop-portable.exe
+            artifacts/android-apk/freodesk-android.apk
+            artifacts/server-linux/freodesk-server-linux
+            artifacts/server-windows/freodesk-server-windows.exe

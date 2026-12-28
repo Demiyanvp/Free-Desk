@@ -1,0 +1,177 @@
+//! Общее состояние приложения: настройки, события для интерфейса,
+//! канал отправки ввода в удалённую сессию.
+
+use crate::config::{self, Config};
+use freodesk_core::protocol::Message;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+
+/// Кадр удалённого экрана для просмотра.
+#[derive(Clone)]
+pub struct FrameData {
+    pub seq: u64,
+    pub width: u16,
+    pub height: u16,
+    pub cursor: (u16, u16, u8),
+    pub jpeg: Vec<u8>,
+}
+
+/// Запрос на подтверждение подключения, ожидающий решения пользователя.
+pub struct ApprovalRequestUi {
+    pub client_name: String,
+    pub client_id: u32,
+    pub respond: oneshot::Sender<bool>,
+}
+
+/// События фоновых задач для интерфейса.
+pub enum UiEvent {
+    Log(String),
+    Error(String),
+    Frame(FrameData),
+    SessionStarted {
+        peer_name: String,
+        peer_id: u32,
+        via: String,
+    },
+    SessionEnded {
+        reason: String,
+    },
+    Approval(ApprovalRequestUi),
+    /// Изменение состояния управления (кто управляет).
+    Control {
+        remote_active: bool,
+        input_allowed: bool,
+    },
+    /// Промежуточный статус (например, «Ожидание подтверждения…»).
+    Status(String),
+}
+
+pub struct Ctx {
+    pub cfg: Mutex<Config>,
+    pub ui_tx: mpsc::UnboundedSender<UiEvent>,
+    pub ui_rx: Mutex<mpsc::UnboundedReceiver<UiEvent>>,
+    /// Канал отправки ввода удалённому ПК (есть только у клиента).
+    pub input_tx: Mutex<Option<mpsc::Sender<Message>>>,
+    /// Хост запущен и принимает подключения.
+    pub host_running: AtomicBool,
+    /// Требуется остановить приём подключений.
+    pub host_cancel: AtomicBool,
+    /// Требуется завершить активную сессию.
+    pub session_kill: AtomicBool,
+    /// Сессия активна.
+    pub session_active: AtomicBool,
+    /// Разрешён ли ввод от удалённой стороны (переключатель «Разрешить / Заблокировать ввод»).
+    pub input_allowed: AtomicBool,
+    /// Удалённая сторона сейчас управляет компьютером.
+    pub remote_active: AtomicBool,
+    /// Задержка возврата управления владельцу, мс.
+    pub owner_delay_ms: AtomicU64,
+    /// Последний кадр для просмотра.
+    pub last_frame: Mutex<Option<FrameData>>,
+    /// Имя подключённого (для плашки сессии).
+    pub peer_name: Mutex<String>,
+    /// Способ подключения (LAN / сервер / ретрансляция).
+    pub peer_via: Mutex<String>,
+}
+
+impl Ctx {
+    pub fn new(cfg: Config) -> Arc<Self> {
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let allow = cfg.allow_input_by_default;
+        let delay = cfg.owner_return_delay_ms;
+        Arc::new(Self {
+            cfg: Mutex::new(cfg),
+            ui_tx,
+            ui_rx: Mutex::new(ui_rx),
+            input_tx: Mutex::new(None),
+            host_running: AtomicBool::new(false),
+            host_cancel: AtomicBool::new(false),
+            session_kill: AtomicBool::new(false),
+            session_active: AtomicBool::new(false),
+            input_allowed: AtomicBool::new(allow),
+            remote_active: AtomicBool::new(false),
+            owner_delay_ms: AtomicU64::new(delay),
+            last_frame: Mutex::new(None),
+            peer_name: Mutex::new(String::new()),
+            peer_via: Mutex::new(String::new()),
+        })
+    }
+
+    pub fn snapshot(&self) -> Config {
+        self.cfg.lock().expect("cfg").clone()
+    }
+
+    pub fn save(&self) {
+        let cfg = self.snapshot();
+        config::save(&cfg);
+        self.owner_delay_ms
+            .store(cfg.owner_return_delay_ms, Ordering::SeqCst);
+    }
+
+    pub fn emit(&self, ev: UiEvent) {
+        let _ = self.ui_tx.send(ev);
+    }
+
+    pub fn log(&self, text: impl Into<String>) {
+        self.emit(UiEvent::Log(text.into()));
+    }
+
+    pub fn error(&self, text: impl Into<String>) {
+        self.emit(UiEvent::Error(text.into()));
+    }
+
+    pub fn status(&self, text: impl Into<String>) {
+        self.emit(UiEvent::Status(text.into()));
+    }
+
+    pub fn take_rx(&self) -> std::sync::MutexGuard<'_, mpsc::UnboundedReceiver<UiEvent>> {
+        self.ui_rx.lock().expect("ui_rx")
+    }
+
+    /// Отправить сообщение ввода удалённому ПК (клиентская сторона).
+    pub fn send_input(&self, msg: Message) {
+        if let Ok(guard) = self.input_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.try_send(msg);
+            }
+        }
+    }
+
+    pub fn input_connected(&self) -> bool {
+        self.input_tx
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn set_session_peer(&self, name: String, via: String) {
+        if let Ok(mut g) = self.peer_name.lock() {
+            *g = name;
+        }
+        if let Ok(mut g) = self.peer_via.lock() {
+            *g = via;
+        }
+    }
+
+    pub fn peer_label(&self) -> String {
+        let name = self.peer_name.lock().map(|s| s.clone()).unwrap_or_default();
+        if name.is_empty() {
+            "Неизвестный пользователь".to_string()
+        } else {
+            name
+        }
+    }
+
+    pub fn peer_via_label(&self) -> String {
+        self.peer_via.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Завершить активную сессию по команде пользователя.
+    pub fn request_disconnect(&self) {
+        self.session_kill.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.input_tx.lock() {
+            *g = None;
+        }
+    }
+}
