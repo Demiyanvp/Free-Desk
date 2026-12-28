@@ -14,6 +14,7 @@ import android.text.TextWatcher
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
@@ -27,83 +28,143 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Free-Desk для Android: просмотр экрана ПК и управление им с телефона.
  * Весь интерфейс — на русском языке.
+ *
+ * Вёрстка собрана под портретную ориентацию: поле «ID/адрес» и кнопка подключения
+ * видны сразу и не требуют поворота телефона.
  */
 class MainActivity : Activity(), ScreenView.Listener {
 
     private lateinit var targetEdit: EditText
     private lateinit var pinEdit: EditText
     private lateinit var serverEdit: EditText
+    private lateinit var connectPanel: LinearLayout
     private lateinit var serverRow: LinearLayout
+    private lateinit var historyRow: LinearLayout
+    private lateinit var historyScroll: HorizontalScrollView
     private lateinit var connectButton: Button
     private lateinit var statusText: TextView
     private lateinit var screenView: ScreenView
     private lateinit var keyboardSink: EditText
     private lateinit var modeButton: Button
+    private lateinit var fullscreenButton: Button
+    private lateinit var warningButton: Button
+    private lateinit var warningText: View
 
     private val ui = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     private var frameThread: Thread? = null
     private var handle = 0L
     private var suppressText = false
+    private var fullscreen = false
     private val modifierState = HashMap<Int, Boolean>()
     private val modifierButtons = HashMap<Int, Button>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Экран не гаснет, пока приложение открыто.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(0xFF15181D.toInt())
+        // Отступы под «челку» и системные панели не мешают полям ввода.
+        root.setPadding(0, 0, 0, 0)
 
-        // Предупреждение безопасности (всегда на виду, как в AnyDesk).
+        // ------------------------------------------------------------------
+        // Предупреждение безопасности: по умолчанию показано, скрывается нажатием
+        // и запоминается (вернуть можно из настроек ⚙).
+        // ------------------------------------------------------------------
         val warn = TextView(this)
-        warn.text =
-            "⚠ Передавайте свой ID и принимайте подключения только от людей, которым вы полностью доверяете"
+        warn.text = "⚠ Принимайте подключения только от тех, кому доверяете"
         warn.setTextColor(0xFFFFE28A.toInt())
         warn.setBackgroundColor(0xFF43351A.toInt())
         warn.textSize = 12f
-        warn.setPadding(dp(10), dp(8), dp(10), dp(8))
+        warn.setPadding(dp(10), dp(6), dp(10), dp(6))
+        warn.setOnClickListener { setWarningHidden(true) }
+        warningText = warn
         root.addView(warn)
 
-        // Верхняя панель: адрес/ID, PIN, кнопка подключения.
-        val top = LinearLayout(this)
-        top.orientation = LinearLayout.HORIZONTAL
-        top.setPadding(dp(6), dp(6), dp(6), dp(2))
+        // ------------------------------------------------------------------
+        // Панель подключения (скрывается в полноэкранном режиме).
+        // ------------------------------------------------------------------
+        connectPanel = LinearLayout(this)
+        connectPanel.orientation = LinearLayout.VERTICAL
+        connectPanel.setPadding(dp(6), dp(4), dp(6), 0)
 
+        // Строка 1: адрес или ID + кнопка настроек.
+        val addressRow = LinearLayout(this)
+        addressRow.orientation = LinearLayout.HORIZONTAL
         targetEdit = EditText(this)
-        targetEdit.hint = "ID или IP-адрес"
+        targetEdit.hint = "ID компьютера или IP-адрес"
         targetEdit.setSingleLine(true)
+        targetEdit.textSize = 14f
         targetEdit.setTextColor(Color.WHITE)
-        top.addView(targetEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        pinEdit = EditText(this)
-        pinEdit.hint = "PIN"
-        pinEdit.setSingleLine(true)
-        pinEdit.inputType = InputType.TYPE_CLASS_NUMBER
-        pinEdit.setTextColor(Color.WHITE)
-        top.addView(pinEdit, LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT))
-
-        connectButton = Button(this)
-        connectButton.text = "Подключиться"
-        connectButton.textSize = 12f
-        connectButton.setOnClickListener { toggleConnection() }
-        top.addView(connectButton)
-
+        targetEdit.setHintTextColor(0xFF7F8A99.toInt())
+        addressRow.addView(
+            targetEdit,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
         val settingsButton = Button(this)
         settingsButton.text = "⚙"
         settingsButton.textSize = 12f
         settingsButton.setOnClickListener { toggleServerRow() }
-        top.addView(settingsButton)
-        root.addView(top)
+        addressRow.addView(
+            settingsButton,
+            LinearLayout.LayoutParams(dp(52), dp(44))
+        )
+        connectPanel.addView(addressRow)
 
-        // Строка настроек сервера (скрыта по умолчанию).
+        // Строка 2: PIN и кнопка подключения (одинаковая ширина при любом тексте).
+        val connectRow = LinearLayout(this)
+        connectRow.orientation = LinearLayout.HORIZONTAL
+        pinEdit = EditText(this)
+        pinEdit.hint = "PIN"
+        pinEdit.setSingleLine(true)
+        pinEdit.textSize = 14f
+        pinEdit.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        pinEdit.setTextColor(Color.WHITE)
+        pinEdit.setHintTextColor(0xFF7F8A99.toInt())
+        connectRow.addView(pinEdit, LinearLayout.LayoutParams(0, dp(48), 0.32f))
+
+        connectButton = Button(this)
+        connectButton.text = "Подключиться"
+        connectButton.textSize = 13f
+        connectButton.setOnClickListener { toggleConnection() }
+        connectRow.addView(connectButton, LinearLayout.LayoutParams(0, dp(48), 0.48f))
+
+        fullscreenButton = Button(this)
+        fullscreenButton.text = "⛶ Экран"
+        fullscreenButton.textSize = 12f
+        fullscreenButton.setOnClickListener { setFullscreen(!fullscreen) }
+        connectRow.addView(fullscreenButton, LinearLayout.LayoutParams(0, dp(48), 0.20f))
+        connectPanel.addView(connectRow)
+
+        // Строка 3: история подключений (последние адреса, до 8 штук).
+        historyScroll = HorizontalScrollView(this)
+        historyScroll.isHorizontalScrollBarEnabled = false
+        historyRow = LinearLayout(this)
+        historyRow.orientation = LinearLayout.HORIZONTAL
+        historyScroll.addView(historyRow)
+        historyScroll.visibility = View.GONE
+        connectPanel.addView(
+            historyScroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        // Строка 4: свой сервер + переключатель предупреждения (скрыта по умолчанию).
         serverRow = LinearLayout(this)
-        serverRow.orientation = LinearLayout.HORIZONTAL
-        serverRow.setPadding(dp(6), 0, dp(6), dp(4))
+        serverRow.orientation = LinearLayout.VERTICAL
         serverRow.visibility = View.GONE
         serverEdit = EditText(this)
         serverEdit.hint = "свой сервер:порт, например vps.мой-домен.ру:21116"
         serverEdit.setSingleLine(true)
+        serverEdit.textSize = 13f
         serverEdit.setTextColor(Color.WHITE)
+        serverEdit.setHintTextColor(0xFF7F8A99.toInt())
         serverEdit.setText(prefs().getString("server", "") ?: "")
         serverEdit.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -112,20 +173,54 @@ class MainActivity : Activity(), ScreenView.Listener {
                 prefs().edit().putString("server", s?.toString() ?: "").apply()
             }
         })
-        serverRow.addView(serverEdit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(serverRow)
+        serverRow.addView(
+            serverEdit,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        warningButton = Button(this)
+        warningButton.textSize = 11f
+        warningButton.setOnClickListener { setWarningHidden(warningText.visibility == View.VISIBLE) }
+        serverRow.addView(
+            warningButton,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(40)
+            )
+        )
+
+        val clearHistory = Button(this)
+        clearHistory.text = "Очистить историю подключений"
+        clearHistory.textSize = 11f
+        clearHistory.setOnClickListener {
+            saveHistory(emptyList())
+            status("История подключений очищена")
+        }
+        serverRow.addView(
+            clearHistory,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(40)
+            )
+        )
+        connectPanel.addView(serverRow)
+        root.addView(connectPanel)
 
         // Строка состояния.
         statusText = TextView(this)
         statusText.setTextColor(0xFF9FD3FF.toInt())
         statusText.textSize = 12f
-        statusText.setPadding(dp(10), 0, dp(10), dp(4))
+        statusText.setPadding(dp(10), dp(2), dp(10), dp(4))
         statusText.text = "Ваш ID: " + deviceId()
         root.addView(statusText)
 
         // Удалённый экран.
         screenView = ScreenView(this)
         screenView.listener = this
+        screenView.fillMode = false
         root.addView(
             screenView,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -133,6 +228,7 @@ class MainActivity : Activity(), ScreenView.Listener {
 
         // Панель специальных клавиш.
         val scroll = HorizontalScrollView(this)
+        scroll.isHorizontalScrollBarEnabled = false
         val keys = LinearLayout(this)
         keys.orientation = LinearLayout.HORIZONTAL
         addKeyButton(keys, "Ctrl", 0x11, true)
@@ -151,32 +247,38 @@ class MainActivity : Activity(), ScreenView.Listener {
         scroll.addView(keys)
         root.addView(
             scroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         )
 
-        // Нижняя панель.
+        // Нижняя панель: у всех кнопок одинаковая ширина, поэтому ничего не «сползает».
         val bottom = LinearLayout(this)
         bottom.orientation = LinearLayout.HORIZONTAL
         modeButton = Button(this)
-        modeButton.text = "Режим: касание"
-        modeButton.textSize = 12f
+        modeButton.text = "Касание"
+        modeButton.textSize = 11f
+        modeButton.isAllCaps = false
         modeButton.setOnClickListener {
             screenView.touchpadMode = !screenView.touchpadMode
-            modeButton.text = if (screenView.touchpadMode) "Режим: тачпад" else "Режим: касание"
+            modeButton.text = if (screenView.touchpadMode) "Тачпад" else "Касание"
         }
-        bottom.addView(modeButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bottom.addView(modeButton, LinearLayout.LayoutParams(0, dp(44), 1f))
 
         val keyboardButton = Button(this)
-        keyboardButton.text = "Клавиатура"
-        keyboardButton.textSize = 12f
+        keyboardButton.text = "Клавиши"
+        keyboardButton.textSize = 11f
+        keyboardButton.isAllCaps = false
         keyboardButton.setOnClickListener { showKeyboard() }
-        bottom.addView(keyboardButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bottom.addView(keyboardButton, LinearLayout.LayoutParams(0, dp(44), 1f))
 
         val clipboardButton = Button(this)
         clipboardButton.text = "Буфер"
-        clipboardButton.textSize = 12f
+        clipboardButton.textSize = 11f
+        clipboardButton.isAllCaps = false
         clipboardButton.setOnClickListener { sendClipboard() }
-        bottom.addView(clipboardButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bottom.addView(clipboardButton, LinearLayout.LayoutParams(0, dp(44), 1f))
         root.addView(bottom)
 
         // Скрытое поле ввода — приёмник текста с экранной клавиатуры.
@@ -223,6 +325,17 @@ class MainActivity : Activity(), ScreenView.Listener {
         root.addView(keyboardSink, LinearLayout.LayoutParams(dp(1), dp(1)))
 
         setContentView(root)
+
+        // Восстанавливаем сохранённые состояния.
+        setWarningHidden(prefs().getBoolean("warning_hidden", false))
+        renderHistory()
+        fillLastTarget()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // В полноэкранном режиме системные панели прячем заново после возврата в приложение.
+        if (fullscreen) setFullscreen(true)
     }
 
     // ------------------------------------------------------------------
@@ -237,10 +350,44 @@ class MainActivity : Activity(), ScreenView.Listener {
         statusText.text = text
     }
 
+    private fun setWarningHidden(hidden: Boolean) {
+        prefs().edit().putBoolean("warning_hidden", hidden).apply()
+        warningText.visibility = if (hidden) View.GONE else View.VISIBLE
+        warningButton.text =
+            if (hidden) "Показывать предупреждение безопасности" else "Скрыть предупреждение безопасности"
+    }
+
+    /** Полноэкранный режим: прячем панель подключения и растягиваем картинку на весь экран. */
+    @Suppress("DEPRECATION")
+    private fun setFullscreen(on: Boolean) {
+        fullscreen = on
+        connectPanel.visibility = if (on) View.GONE else View.VISIBLE
+        warningText.visibility =
+            if (on || prefs().getBoolean("warning_hidden", false)) View.GONE else View.VISIBLE
+        screenView.fillMode = on
+        fullscreenButton.text = if (on) "⛶ Выйти" else "⛶ Экран"
+
+        if (on) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        }
+    }
+
     private fun addKeyButton(parent: LinearLayout, label: String, vk: Int, sticky: Boolean) {
         val button = Button(this)
         button.text = label
         button.textSize = 12f
+        button.isAllCaps = false
         button.setTextColor(Color.WHITE)
         button.setBackgroundColor(0xFF333A44.toInt())
         button.setPadding(dp(8), 0, dp(8), 0)
@@ -301,6 +448,11 @@ class MainActivity : Activity(), ScreenView.Listener {
         imm.showSoftInput(keyboardSink, InputMethodManager.SHOW_IMPLICIT)
     }
 
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+    }
+
     private fun sendClipboard() {
         val h = handle
         if (h == 0L) {
@@ -320,6 +472,63 @@ class MainActivity : Activity(), ScreenView.Listener {
         }
         Native.setClipboard(h, text.toByteArray(Charsets.UTF_8))
         status("Текст отправлен в буфер обмена компьютера")
+    }
+
+    // ------------------------------------------------------------------
+    // История подключений
+    // ------------------------------------------------------------------
+
+    private fun loadHistory(): List<String> {
+        val raw = prefs().getString("history", "") ?: ""
+        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun saveHistory(items: List<String>) {
+        prefs().edit().putString("history", items.take(8).joinToString("\n")).apply()
+        renderHistory()
+    }
+
+    private fun remember(entry: String) {
+        val trimmed = entry.trim()
+        if (trimmed.isEmpty()) return
+        val list = loadHistory().filter { it != trimmed }.toMutableList()
+        list.add(0, trimmed)
+        saveHistory(list)
+    }
+
+    private fun renderHistory() {
+        val items = loadHistory()
+        historyRow.removeAllViews()
+        historyScroll.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        for (item in items) {
+            val chip = Button(this)
+            chip.text = item
+            chip.textSize = 11f
+            chip.isAllCaps = false
+            chip.setTextColor(Color.WHITE)
+            chip.setBackgroundColor(0xFF262D37.toInt())
+            chip.setPadding(dp(8), 0, dp(8), 0)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(38)
+            )
+            lp.setMargins(dp(2), dp(2), dp(2), dp(2))
+            chip.setOnClickListener {
+                targetEdit.setText(item)
+                targetEdit.setSelection(targetEdit.text.length)
+                if (handle == 0L) toggleConnection()
+            }
+            historyRow.addView(chip, lp)
+        }
+    }
+
+    private fun fillLastTarget() {
+        if (targetEdit.text.isNotEmpty()) return
+        val last = prefs().getString("last_target", "") ?: ""
+        if (last.isNotEmpty()) {
+            targetEdit.setText(last)
+            targetEdit.setSelection(targetEdit.text.length)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -367,7 +576,7 @@ class MainActivity : Activity(), ScreenView.Listener {
         if (isId) {
             val serverText = prefs().getString("server", "") ?: ""
             if (serverText.trim().isEmpty()) {
-                status("Для подключения по ID укажите свой сервер (кнопка ⚙). В локальной сети подключитесь по IP.")
+                status("Для подключения по ID укажите свой сервер (⚙). В локальной сети подключайтесь по IP.")
                 serverRow.visibility = View.VISIBLE
                 return
             }
@@ -400,6 +609,11 @@ class MainActivity : Activity(), ScreenView.Listener {
         handle = newHandle
         connectButton.text = "Отключиться"
         status("Подключение…")
+        prefs().edit().putString("last_target", target).apply()
+        remember(target)
+        hideKeyboard()
+        targetEdit.clearFocus()
+        pinEdit.clearFocus()
         startFrameLoop()
     }
 
@@ -457,7 +671,6 @@ class MainActivity : Activity(), ScreenView.Listener {
                     if (bitmap != null) {
                         ui.post {
                             screenView.updateFrame(bitmap)
-                            screenView.updateCursor(cursorX, cursorY)
                             if (width > 0 && height > 0) {
                                 status("Экран ${width}×${height} · управление активно")
                             }

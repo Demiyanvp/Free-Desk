@@ -365,6 +365,7 @@ async fn owner_guard(ctx: Arc<Ctx>, writer: Arc<Mutex<ChannelWriter>>, guard: Ar
     let mut monitor = OwnerMonitor::new();
     let mut allowed_last = ctx.input_allowed.load(Ordering::SeqCst);
     let mut remote_reported = false;
+    let mut suspicious_ticks = 0u32;
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if ctx.session_kill.load(Ordering::SeqCst) {
@@ -372,12 +373,26 @@ async fn owner_guard(ctx: Arc<Ctx>, writer: Arc<Mutex<ChannelWriter>>, guard: Ar
         }
 
         // 1. Локальный ввод владельца.
+        //
+        // Сравнение положения курсора делаем «шире» (24 px), только когда мы давно
+        // ничего не вводили, и требуем двух подряд срабатываний: иначе округление
+        // координат и инерция вызывают ложные перехваты и управление «дёргается».
         let actual = input::cursor_position();
-        let mouse_diverged = dist(actual, guard.expected()) > 8;
-        let since_inject = guard.now_ms().saturating_sub(guard.last_inject_ms.load(Ordering::SeqCst));
-        let keyboard_local = monitor.poll_local_input() && since_inject > 250;
+        let since_inject = guard
+            .now_ms()
+            .saturating_sub(guard.last_inject_ms.load(Ordering::SeqCst));
+        let mouse_diverged = dist(actual, guard.expected()) > 24 && since_inject > 180;
+        let keyboard_local = monitor.poll_local_input() && since_inject > 300;
 
-        if mouse_diverged || keyboard_local {
+        if mouse_diverged {
+            suspicious_ticks = suspicious_ticks.saturating_add(1);
+        } else {
+            suspicious_ticks = 0;
+        }
+        let owner_active = keyboard_local || suspicious_ticks >= 2;
+
+        if owner_active {
+            suspicious_ticks = 0;
             let delay = ctx.owner_delay_ms.load(Ordering::SeqCst);
             guard.block_for(delay);
             guard.mark_inject(Some(actual));
