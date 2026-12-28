@@ -439,6 +439,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
                 via: via.clone(),
                 result: reason.clone(),
                 trusted: cfg.is_trusted(who.id),
+                count: 1,
             });
             ctx.error(format!("Подключение не установлено: {reason}"));
             return;
@@ -519,6 +520,7 @@ pub async fn serve(ctx: Arc<Ctx>, transport: Transport, via: String, peer: Strin
             "подключено".to_string()
         },
         trusted: trusted_device,
+        count: 1,
     });
     if trusted_device && auth_mode == AuthMode::Approval {
         ctx.log(format!(
