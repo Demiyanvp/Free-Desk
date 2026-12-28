@@ -4,6 +4,8 @@
 //! поэтому работают системные сочетания (Alt+Tab, Ctrl+C/V, Win+…) и
 //! эмуляция учитывается системой так же, как физический ввод.
 
+#![allow(dead_code)]
+
 use freodesk_core::protocol::{cursor_shape, mouse_button};
 
 #[cfg(windows)]
@@ -126,7 +128,7 @@ mod platform {
     }
 
     fn classify(handle: HCURSOR) -> u8 {
-        if handle.0 == 0 {
+        if handle.0.is_null() {
             return 0;
         }
         let table: [(windows::core::PCWSTR, u8); 12] = [
@@ -202,7 +204,4 @@ mod platform {
     pub fn set_cursor_position(_x: i32, _y: i32) {}
 }
 
-pub use platform::{
-    cursor_info, cursor_position, key_event, mouse_button_event, mouse_wheel, move_mouse,
-    screen_size, set_cursor_position,
-};
+pub use platform::{cursor_info, cursor_position, key_event, mouse_button_event, mouse_wheel, move_mouse};

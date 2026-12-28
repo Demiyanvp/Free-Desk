@@ -59,7 +59,7 @@ pub async fn connect(
     client_name: String,
     pin: Option<String>,
     default_lan_port: u16,
-    on_status: &dyn Fn(&str),
+    on_status: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<HandshakeResult, String> {
     let transport = match target {
         Target::Lan(addr) => {
@@ -107,7 +107,7 @@ pub async fn connect_direct(addr: &str, default_port: u16) -> Result<Transport, 
 pub async fn negotiate(
     server: &ServerAddr,
     host_id: u32,
-    on_status: &dyn Fn(&str),
+    on_status: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Transport, String> {
     let mut client = SignalingClient::connect(&server.signal())
         .await

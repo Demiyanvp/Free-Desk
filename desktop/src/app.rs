@@ -318,7 +318,7 @@ impl App {
             if mode == "pin" {
                 ui.horizontal(|ui| {
                     ui.label("PIN-код (минимум 4 символа):");
-                    let resp = ui.add(egui::TextEdit::singleline(&mut pin).width(120.0).password(false));
+                    let resp = ui.add(egui::TextEdit::singleline(&mut pin).desired_width(120.0).password(false));
                     if resp.changed() {
                         changed = true;
                     }
@@ -427,7 +427,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.connect_target)
                         .hint_text("123 456 789 или 192.168.1.10")
-                        .width(240.0),
+                        .desired_width(240.0),
                 );
             });
             ui.horizontal(|ui| {
@@ -435,7 +435,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.connect_pin)
                         .hint_text("необязательно")
-                        .width(160.0),
+                        .desired_width(160.0),
                 );
             });
             ui.add_space(4.0);
@@ -516,14 +516,14 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings.server_host)
                         .hint_text("например, мои-сервер.ру")
-                        .width(240.0),
+                        .desired_width(240.0),
                 );
             });
             ui.horizontal(|ui| {
                 ui.label("Порт сигналинга:");
                 let mut p = self.settings.signal_port.to_string();
                 if ui
-                    .add(egui::TextEdit::singleline(&mut p).width(80.0))
+                    .add(egui::TextEdit::singleline(&mut p).desired_width(80.0))
                     .changed()
                 {
                     if let Ok(v) = p.parse::<u16>() {
@@ -533,7 +533,7 @@ impl App {
                 ui.label("Порт ретрансляции:");
                 let mut r = self.settings.relay_port.to_string();
                 if ui
-                    .add(egui::TextEdit::singleline(&mut r).width(80.0))
+                    .add(egui::TextEdit::singleline(&mut r).desired_width(80.0))
                     .changed()
                 {
                     if let Ok(v) = r.parse::<u16>() {
@@ -545,7 +545,7 @@ impl App {
                 ui.label("Порт прямых подключений (LAN):");
                 let mut p = self.settings.lan_port.to_string();
                 if ui
-                    .add(egui::TextEdit::singleline(&mut p).width(80.0))
+                    .add(egui::TextEdit::singleline(&mut p).desired_width(80.0))
                     .changed()
                 {
                     if let Ok(v) = p.parse::<u16>() {
@@ -709,7 +709,7 @@ impl App {
         let cy = rect.min.y + self.cursor_pos.1 as f32 * scale;
         painter.line_segment(
             [egui::pos2(cx, cy), egui::pos2(cx + 10.0, cy + 16.0)],
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 255, 255)),
+            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 255, 255)),
         );
         let _ = self.cursor_shape;
 
