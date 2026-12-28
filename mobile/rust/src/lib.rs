@@ -1,0 +1,451 @@
+//! Free-Desk Mobile — JNI-мост между Android-приложением и ядром Free-Desk.
+//!
+//! Строки передаются как массивы байтов UTF-8 (это надёжнее, чем JNI-строки
+//! в разных версиях окружения), кадры экрана — как один массив байтов:
+//! `[u64 seq][u16 ширина][u16 высота][u16 курсор X][u16 курсор Y][u8 форма][JPEG…]`.
+
+use freodesk_core::client::{self, ServerAddr, Target};
+use freodesk_core::protocol::Message;
+use jni::objects::{JByteArray, JClass, JObject};
+use jni::sys::{jboolean, jbyteArray, jint, jlong};
+use jni::JNIEnv;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::mpsc;
+
+struct FrameSlot {
+    seq: u64,
+    taken: u64,
+    data: Vec<u8>,
+}
+
+impl Default for FrameSlot {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            taken: 0,
+            data: Vec::new(),
+        }
+    }
+}
+
+struct Session {
+    input: mpsc::Sender<Message>,
+    latest: Arc<Mutex<FrameSlot>>,
+    kill: Arc<AtomicBool>,
+}
+
+static SESSIONS: OnceLock<Mutex<HashMap<i64, Arc<Session>>>> = OnceLock::new();
+static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn sessions() -> &'static Mutex<HashMap<i64, Arc<Session>>> {
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn error_slot() -> &'static Mutex<String> {
+    LAST_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn set_error(text: impl Into<String>) {
+    if let Ok(mut e) = error_slot().lock() {
+        *e = text.into();
+    }
+}
+
+fn byte_string(env: &mut JNIEnv, arr: &JByteArray) -> String {
+    match env.convert_byte_array(arr) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+fn to_java_bytes(env: &mut JNIEnv, data: &[u8]) -> jbyteArray {
+    match env.byte_array_from_slice(data) {
+        Ok(arr) => JObject::from(arr).into_raw() as jbyteArray,
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn session_of(handle: i64) -> Option<Arc<Session>> {
+    sessions().lock().ok()?.get(&handle).cloned()
+}
+
+fn start(
+    target: Target,
+    server: Option<ServerAddr>,
+    our_id: u32,
+    name: String,
+    pin: Option<String>,
+    lan_port: u16,
+) -> jlong {
+    let handle = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    let (tx, mut rx) = mpsc::channel::<Message>(256);
+    let latest = Arc::new(Mutex::new(FrameSlot::default()));
+    let kill = Arc::new(AtomicBool::new(false));
+
+    let session = Arc::new(Session {
+        input: tx,
+        latest: latest.clone(),
+        kill: kill.clone(),
+    });
+    if let Ok(mut map) = sessions().lock() {
+        map.insert(handle, session);
+    }
+    set_error("");
+
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                set_error(format!("Не удалось запустить сетевой движок: {e}"));
+                if let Ok(mut map) = sessions().lock() {
+                    map.remove(&handle);
+                }
+                return;
+            }
+        };
+        runtime.block_on(async move {
+            let opened =
+                client::connect(&target, &server, our_id, name, pin, lan_port, &|_s| {}).await;
+            let hs = match opened {
+                Ok(h) => h,
+                Err(e) => {
+                    set_error(e);
+                    if let Ok(mut map) = sessions().lock() {
+                        map.remove(&handle);
+                    }
+                    return;
+                }
+            };
+            let (writer, mut reader) = hs.channel.split();
+            let writer = Arc::new(tokio::sync::Mutex::new(writer));
+
+            // Отправка ввода из интерфейса.
+            let writer_in = writer.clone();
+            let kill_in = kill.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if kill_in.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if writer_in.lock().await.send(&msg).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // Приём кадров экрана.
+            loop {
+                if kill.load(Ordering::SeqCst) {
+                    let _ = writer
+                        .lock()
+                        .await
+                        .send(&Message::Disconnect { reason: 0 })
+                        .await;
+                    break;
+                }
+                match reader.recv().await {
+                    Ok(Message::VideoFrame {
+                        seq,
+                        width,
+                        height,
+                        cursor_x,
+                        cursor_y,
+                        cursor_shape,
+                        jpeg,
+                    }) => {
+                        let mut packet = Vec::with_capacity(17 + jpeg.len());
+                        packet.extend_from_slice(&seq.to_le_bytes());
+                        packet.extend_from_slice(&width.to_le_bytes());
+                        packet.extend_from_slice(&height.to_le_bytes());
+                        packet.extend_from_slice(&cursor_x.to_le_bytes());
+                        packet.extend_from_slice(&cursor_y.to_le_bytes());
+                        packet.push(cursor_shape);
+                        packet.extend_from_slice(&jpeg);
+                        if let Ok(mut slot) = latest.lock() {
+                            slot.seq = seq;
+                            slot.data = packet;
+                        }
+                    }
+                    Ok(Message::Ping { ts }) => {
+                        let _ = writer.lock().await.send(&Message::Pong { ts }).await;
+                    }
+                    Ok(Message::Disconnect { .. }) => {
+                        set_error("Удалённый компьютер завершил сессию");
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        set_error(format!("Соединение прервано: {e}"));
+                        break;
+                    }
+                }
+            }
+            if let Ok(mut map) = sessions().lock() {
+                map.remove(&handle);
+            }
+        });
+    });
+
+    handle
+}
+
+// ---------------------------------------------------------------------------
+// JNI-функции
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_connectById<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    host_id: jint,
+    server: JByteArray<'local>,
+    signal_port: jint,
+    relay_port: jint,
+    our_id: jint,
+    pin: JByteArray<'local>,
+    name: JByteArray<'local>,
+    lan_port: jint,
+) -> jlong {
+    let server_host = byte_string(&mut env, &server);
+    if server_host.trim().is_empty() {
+        set_error("Укажите адрес своего сервера сигналинга");
+        return 0;
+    }
+    let pin = if pin.is_null() {
+        None
+    } else {
+        let p = byte_string(&mut env, &pin);
+        if p.trim().len() >= 4 {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let name = byte_string(&mut env, &name);
+    let addr = ServerAddr::new(
+        server_host,
+        signal_port.max(1) as u16,
+        relay_port.max(1) as u16,
+    );
+    start(
+        Target::ById(host_id.max(0) as u32),
+        Some(addr),
+        our_id.max(0) as u32,
+        name,
+        pin,
+        lan_port.max(1) as u16,
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_connectLan<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    address: JByteArray<'local>,
+    our_id: jint,
+    pin: JByteArray<'local>,
+    name: JByteArray<'local>,
+    lan_port: jint,
+) -> jlong {
+    let addr = byte_string(&mut env, &address);
+    if addr.trim().is_empty() {
+        set_error("Укажите IP-адрес компьютера");
+        return 0;
+    }
+    let pin = if pin.is_null() {
+        None
+    } else {
+        let p = byte_string(&mut env, &pin);
+        if p.trim().len() >= 4 {
+            Some(p)
+        } else {
+            None
+        }
+    };
+    let name = byte_string(&mut env, &name);
+    start(
+        Target::Lan(addr),
+        None,
+        our_id.max(0) as u32,
+        name,
+        pin,
+        lan_port.max(1) as u16,
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_recvFrame<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jbyteArray {
+    let Some(session) = session_of(handle as i64) else {
+        return std::ptr::null_mut();
+    };
+    let data = {
+        let Ok(mut slot) = session.latest.lock() else {
+            return std::ptr::null_mut();
+        };
+        if slot.seq > slot.taken && !slot.data.is_empty() {
+            slot.taken = slot.seq;
+            Some(slot.data.clone())
+        } else {
+            None
+        }
+    };
+    match data {
+        Some(d) => to_java_bytes(&mut env, &d),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_mouseMove(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    x: jint,
+    y: jint,
+) {
+    if let Some(s) = session_of(handle as i64) {
+        let _ = s.input.try_send(Message::MouseMove {
+            x: x.clamp(0, 65535) as u16,
+            y: y.clamp(0, 65535) as u16,
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_mouseButton(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    button: jint,
+    down: jboolean,
+) {
+    if let Some(s) = session_of(handle as i64) {
+        let _ = s.input.try_send(Message::MouseButton {
+            button: button.clamp(0, 2) as u8,
+            down: down != 0,
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_wheel(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    delta: jint,
+) {
+    if let Some(s) = session_of(handle as i64) {
+        let _ = s.input.try_send(Message::MouseWheel {
+            delta: delta.clamp(-20, 20) as i16,
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_keyEvent(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    vk: jint,
+    down: jboolean,
+    unicode: jint,
+) {
+    if let Some(s) = session_of(handle as i64) {
+        let ch = if unicode > 0 {
+            char::from_u32(unicode as u32)
+        } else {
+            None
+        };
+        let _ = s.input.try_send(Message::KeyEvent {
+            vk_code: vk.clamp(0, 65535) as u16,
+            down: down != 0,
+            unicode: ch,
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_textInput<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    text: JByteArray<'local>,
+) {
+    let text = byte_string(&mut env, &text);
+    if text.is_empty() {
+        return;
+    }
+    if let Some(s) = session_of(handle as i64) {
+        for ch in text.chars() {
+            let _ = s.input.try_send(Message::KeyEvent {
+                vk_code: 0,
+                down: true,
+                unicode: Some(ch),
+            });
+            let _ = s.input.try_send(Message::KeyEvent {
+                vk_code: 0,
+                down: false,
+                unicode: Some(ch),
+            });
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_setClipboard<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    text: JByteArray<'local>,
+) {
+    let text = byte_string(&mut env, &text);
+    if let Some(s) = session_of(handle as i64) {
+        let _ = s.input.try_send(Message::ClipboardText { text });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_disconnect(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if let Some(s) = session_of(handle as i64) {
+        s.kill.store(true, Ordering::SeqCst);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_isConnected(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jboolean {
+    match session_of(handle as i64) {
+        Some(s) if !s.kill.load(Ordering::SeqCst) => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_freodesk_mobile_Native_lastError<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jbyteArray {
+    let text = error_slot()
+        .lock()
+        .map(|e| e.clone())
+        .unwrap_or_default();
+    to_java_bytes(&mut env, text.as_bytes())
+}

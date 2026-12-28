@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/target/
+
+# Android / Gradle
+mobile/.gradle/
+mobile/app/build/
+mobile/local.properties
+mobile/build/
+mobile/app/src/main/jniLibs/
+*.apk
+*.aab
+
+# Артефакты сборки
+dist/
+
+# Конфигурация приложения (создаётся рядом с .exe)
+freodesk.json
+
+# IDE и ОС
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

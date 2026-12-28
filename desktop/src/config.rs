@@ -1,0 +1,158 @@
+//! Конфигурация Free-Desk (файл `freodesk.json` рядом с `.exe`).
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+fn default_pin() -> String {
+    // Не задаём PIN по умолчанию: безопаснее подтверждение в один клик.
+    String::new()
+}
+
+fn default_auth_mode() -> String {
+    "approval".to_string()
+}
+
+fn default_signal_port() -> u16 {
+    21116
+}
+
+fn default_relay_port() -> u16 {
+    21117
+}
+
+fn default_lan_port() -> u16 {
+    21115
+}
+
+fn default_fps() -> u32 {
+    20
+}
+
+fn default_quality() -> u8 {
+    60
+}
+
+fn default_return_delay() -> u64 {
+    1000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// 9-значный ID этого компьютера.
+    pub id: u32,
+    /// Постоянный PIN (используется при режиме авторизации `pin`).
+    #[serde(default = "default_pin")]
+    pub pin: String,
+    /// `approval` — подтверждение в один клик, `pin` — запрос PIN-кода.
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    /// Адрес своего сервера сигналинга (пусто — только локальная сеть).
+    #[serde(default)]
+    pub server_host: String,
+    #[serde(default = "default_signal_port")]
+    pub signal_port: u16,
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
+    /// Порт прямых подключений по локальной сети.
+    #[serde(default = "default_lan_port")]
+    pub lan_port: u16,
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    #[serde(default = "default_quality")]
+    pub quality: u8,
+    /// Задержка возврата управления владельцу ПК, мс.
+    #[serde(default = "default_return_delay")]
+    pub owner_return_delay_ms: u64,
+    /// Разрешать удалённый ввод по умолчанию.
+    #[serde(default = "default_true")]
+    pub allow_input_by_default: bool,
+    /// Принимать прямые подключения по локальной сети без сервера.
+    #[serde(default = "default_true")]
+    pub accept_lan: bool,
+    /// Последний использованный ID/адрес для подключения.
+    #[serde(default)]
+    pub last_target: String,
+    /// Пользователь подтвердил, что прочитал предупреждение безопасности.
+    #[serde(default)]
+    pub warning_ack: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Config {
+    pub fn new_with_defaults() -> Self {
+        let seed = freodesk_core::id::machine_seed();
+        Self {
+            id: freodesk_core::id::generate_id(&seed),
+            pin: default_pin(),
+            auth_mode: default_auth_mode(),
+            server_host: String::new(),
+            signal_port: default_signal_port(),
+            relay_port: default_relay_port(),
+            lan_port: default_lan_port(),
+            fps: default_fps(),
+            quality: default_quality(),
+            owner_return_delay_ms: default_return_delay(),
+            allow_input_by_default: true,
+            accept_lan: true,
+            last_target: String::new(),
+            warning_ack: false,
+        }
+    }
+
+    pub fn signal_addr(&self) -> String {
+        format!("{}:{}", self.server_host.trim(), self.signal_port)
+    }
+
+    pub fn relay_addr(&self) -> String {
+        format!("{}:{}", self.server_host.trim(), self.relay_port)
+    }
+
+    pub fn server_configured(&self) -> bool {
+        !self.server_host.trim().is_empty()
+    }
+}
+
+/// Путь к файлу настроек: рядом с исполняемым файлом (портативный режим).
+pub fn config_path() -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("freodesk.json")
+}
+
+pub fn load() -> Config {
+    let path = config_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        match serde_json::from_str::<Config>(&text) {
+            Ok(mut cfg) => {
+                if cfg.id < 100_000_000 {
+                    cfg.id = freodesk_core::id::generate_id(&freodesk_core::id::machine_seed());
+                }
+                cfg.lan_port = cfg.lan_port.max(1024);
+                cfg.fps = cfg.fps.clamp(1, 60);
+                cfg.quality = cfg.quality.clamp(20, 95);
+                return cfg;
+            }
+            Err(e) => {
+                eprintln!("Не удалось прочитать freodesk.json: {e}. Созданы настройки по умолчанию.");
+            }
+        }
+    }
+    let cfg = Config::new_with_defaults();
+    save(&cfg);
+    cfg
+}
+
+pub fn save(cfg: &Config) {
+    let path = config_path();
+    match serde_json::to_string_pretty(cfg) {
+        Ok(text) => {
+            let _ = std::fs::write(&path, text);
+        }
+        Err(e) => eprintln!("Не удалось сохранить настройки: {e}"),
+    }
+}

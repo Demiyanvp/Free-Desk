@@ -1,0 +1,20 @@
+[package]
+name = "freodesk-mobile"
+version = "0.1.0"
+edition = "2021"
+description = "Free-Desk: мобильное ядро (JNI-мост для Android)"
+
+[lib]
+name = "freodesk_mobile"
+crate-type = ["cdylib"]
+
+[dependencies]
+freodesk-core = { path = "../../core" }
+jni = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 2
+strip = true
